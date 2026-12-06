@@ -1,7 +1,11 @@
 #pragma once
-// OpenAI-style tool calling for the Qwen4 chat protocol (see encoding_qwen4.py in the model dir).
+// OpenAI-style tool calling for the Qwen4 chat protocol (see encoding_qwen4.py and qwen4_detector.py).
+#include "extensa/core/json.hpp"
+
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,13 +26,38 @@ std::string py_json(std::string_view raw);
 // are rendered like json.dumps, as in encoding_qwen4.py.
 bool tool_call_prompt_args(std::string_view arguments, std::vector<std::pair<std::string, std::string>>& out);
 
-struct ParsedToolCall {
-    std::string name;
-    std::string arguments_json;  // compact JSON object text
+enum class ParamType : uint8_t {
+    Any = 0,
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+    Null,
 };
 
-// Parses text that starts at the first "<tool_call>" and holds only tool-call blocks.
-// Returns false when any block is malformed, so the caller can fall back to plain content.
-bool parse_tool_calls(std::string_view text, std::vector<ParsedToolCall>& out);
+// Maps function_name -> (parameter_name -> expected JSON-Schema parameter type).
+using ToolParamSchemas = std::unordered_map<std::string, std::unordered_map<std::string, ParamType>>;
+
+// Extract parameter type hints from an OpenAI `tools` JSON array (mirrors qwen4_detector.py).
+ToolParamSchemas extract_tool_param_schemas(const extensa::json::Value& tools_array);
+
+struct ParsedToolCall {
+    std::string name;
+    std::string arguments_json;  // compact RFC 8259 JSON object text
+};
+
+// Parses the body inside one <tool_call>...</tool_call> block.
+bool parse_tool_call_body(std::string_view inner,
+                          ParsedToolCall& out,
+                          const ToolParamSchemas* schemas = nullptr);
+
+// Parses text containing only <tool_call>...</tool_call> blocks (with optional whitespace).
+// Returns false when any block is malformed or non-whitespace text appears outside blocks,
+// so the caller can fall back to plain content.
+bool parse_tool_calls(std::string_view text,
+                      std::vector<ParsedToolCall>& out,
+                      const ToolParamSchemas* schemas = nullptr);
 
 }  // namespace extensa::server

@@ -255,6 +255,23 @@ void handle_chat_completions(int fd,
         return;
     }
 
+    auto json_id_to_string = [](const json::Value* v, std::string& out) -> bool {
+        if (!v || v->is_null()) return false;
+        if (v->is_string()) {
+            out = v->as_string();
+            return true;
+        }
+        if (v->is_int()) {
+            out = std::to_string(v->as_i64());
+            return true;
+        }
+        if (v->is_double()) {
+            out = std::to_string(v->as_f64());
+            return true;
+        }
+        return false;
+    };
+
     std::vector<tokenizer::ChatMessage> msgs;
     for (const auto& m : msgs_val->as_array()) {
         if (!m.is_object()) continue;
@@ -274,21 +291,32 @@ void handle_chat_completions(int fd,
         }
         if (const auto* rc = m.get("reasoning_content"); rc && rc->is_string()) {
             cm.reasoning_content = rc->as_string();
+        } else if (const auto* r = m.get("reasoning"); r && r->is_string()) {
+            cm.reasoning_content = r->as_string();
         }
         if (const auto* tcs = m.get("tool_calls"); tcs && tcs->is_array()) {
             for (const auto& tc : tcs->as_array()) {
                 const auto* fn = tc.is_object() ? tc.get("function") : nullptr;
                 const auto* name = (fn && fn->is_object()) ? fn->get("name") : nullptr;
                 const auto* args = (fn && fn->is_object()) ? fn->get("arguments") : nullptr;
+                const bool args_present = args && !args->is_null();
                 tokenizer::ToolCall call;
-                if (!name || !name->is_string() || (args && !args->is_string()) ||
-                    !tool_call_prompt_args(args ? args->as_string() : std::string_view{}, call.args)) {
+                if (!name || !name->is_string() || (args_present && !args->is_string()) ||
+                    !tool_call_prompt_args(args_present ? args->as_string() : std::string_view{}, call.args)) {
                     send_json_response(fd, 400, "Bad Request",
                                        R"({"error":{"message":"invalid tool_calls entry: function.name and a JSON-object string function.arguments are required","type":"invalid_request_error"}})");
                     return;
                 }
                 call.name = name->as_string();
+                call.has_id = json_id_to_string(tc.get("id"), call.id);
                 cm.tool_calls.push_back(std::move(call));
+            }
+        }
+        if (cm.role == "tool") {
+            if (const auto* tcid = m.get("tool_call_id")) {
+                cm.has_tool_call_id = json_id_to_string(tcid, cm.tool_call_id);
+            } else if (const auto* legacy_id = m.get("id")) {
+                cm.has_tool_call_id = json_id_to_string(legacy_id, cm.tool_call_id);
             }
         }
         msgs.push_back(std::move(cm));
@@ -357,23 +385,32 @@ void handle_chat_completions(int fd,
 
     // OpenAI `tools`: rendered into the system turn; `tool_choice: "none"` hides them.
     // shortcut: a named tool_choice is not forced, only "none" is honored; add forcing if a client needs it.
-    if (const auto* tl = root.get("tools"); tl && tl->is_array() && !tl->as_array().empty()) {
-        const auto* choice = root.get("tool_choice");
-        const bool hide = choice && choice->is_string() && choice->as_string() == "none";
-        if (!hide) {
-            std::vector<std::string> raw;
-            bool ok = raw_top_level_array(body, "tools", raw) && raw.size() == tl->as_array().size();
-            for (size_t i = 0; ok && i < raw.size(); ++i) {
-                const auto& t = tl->as_array()[i];
-                const auto* ty = t.is_object() ? t.get("type") : nullptr;
-                const auto* fn = t.is_object() ? t.get("function") : nullptr;
-                ok = ty && ty->is_string() && ty->as_string() == "function" && fn && fn->is_object();
-                if (ok) chat_opts.tools.push_back(py_json(raw[i]));
-            }
-            if (!ok) {
-                send_json_response(fd, 400, "Bad Request",
-                                   R"({"error":{"message":"each tools entry must be {\"type\":\"function\",\"function\":{...}}","type":"invalid_request_error"}})");
-                return;
+    ToolParamSchemas tool_schemas;
+    if (const auto* tl = root.get("tools"); tl && !tl->is_null()) {
+        if (!tl->is_array()) {
+            send_json_response(fd, 400, "Bad Request",
+                               R"({"error":{"message":"tools must be an array","type":"invalid_request_error"}})");
+            return;
+        }
+        if (!tl->as_array().empty()) {
+            const auto* choice = root.get("tool_choice");
+            const bool hide = choice && choice->is_string() && choice->as_string() == "none";
+            if (!hide) {
+                std::vector<std::string> raw;
+                bool ok = raw_top_level_array(body, "tools", raw) && raw.size() == tl->as_array().size();
+                for (size_t i = 0; ok && i < raw.size(); ++i) {
+                    const auto& t = tl->as_array()[i];
+                    const auto* ty = t.is_object() ? t.get("type") : nullptr;
+                    const auto* fn = t.is_object() ? t.get("function") : nullptr;
+                    ok = ty && ty->is_string() && ty->as_string() == "function" && fn && fn->is_object();
+                    if (ok) chat_opts.tools.push_back(py_json(raw[i]));
+                }
+                if (!ok) {
+                    send_json_response(fd, 400, "Bad Request",
+                                       R"({"error":{"message":"each tools entry must be {\"type\":\"function\",\"function\":{...}}","type":"invalid_request_error"}})");
+                    return;
+                }
+                tool_schemas = extract_tool_param_schemas(*tl);
             }
         }
     }
@@ -432,7 +469,7 @@ void handle_chat_completions(int fd,
     std::vector<uint32_t> extra_ckpt_hints;
     size_t leading_sys = 0;
     while (leading_sys < msgs.size() && msgs[leading_sys].role == "system") ++leading_sys;
-    if (leading_sys > 0 && leading_sys < msgs.size()) {
+    if ((leading_sys > 0 || tools_enabled) && leading_sys < msgs.size()) {
         tokenizer::ChatOptions sys_opts = chat_opts;
         sys_opts.add_generation_prompt = false;
         std::vector<tokenizer::ChatMessage> sys_msgs(msgs.begin(), msgs.begin() + static_cast<ptrdiff_t>(leading_sys));
@@ -502,9 +539,16 @@ void handle_chat_completions(int fd,
 
     std::string full_reasoning;
     // With tools on, everything from the <tool_call> control token on is held back and parsed at the end.
+    // Delimit blocks by control token IDs (<tool_call> / </tool_call>) so literal "</tool_call>" inside
+    // code/file arguments never prematurely closes a call (matches encoding_qwen4.py).
     const int32_t tool_call_open_id = tools_enabled ? tok.special_id("<tool_call>") : -1;
+    const int32_t tool_call_close_id = tools_enabled ? tok.special_id("</tool_call>") : -1;
     bool in_tool = false;
-    std::string tool_buf;
+    bool in_tool_block = false;
+    bool tool_blocks_valid = true;
+    std::string tool_raw_buf;
+    std::string cur_tool_body;
+    std::vector<std::string> raw_tool_bodies;
     std::string full_content;
     std::string utf8_pending;
     StopSequenceFilter stop_filter(std::move(stop_seqs));
@@ -541,19 +585,45 @@ void handle_chat_completions(int fd,
         if (grammar_runner) {
             (void) grammar_runner->accept_token(next_tok);
         }
-        if (think_end_id >= 0 && next_tok == think_end_id) {
+        if (!in_tool && think_end_id >= 0 && next_tok == think_end_id) {
             in_think = false;
             return true;
         }
-        if (think_start_id >= 0 && next_tok == think_start_id) {
+        if (!in_tool && think_start_id >= 0 && next_tok == think_start_id) {
             in_think = true;
             return true;
         }
-        if (!in_think && !in_tool && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
-            std::string held;
-            stop_filter.flush(held);
-            if (!held.empty() && !send_delta_text(/*reasoning=*/false, held)) return false;
-            in_tool = true;
+        if (!in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
+            if (!in_tool) {
+                std::string held;
+                stop_filter.flush(held);
+                if (!held.empty() && !send_delta_text(/*reasoning=*/false, held)) return false;
+                in_tool = true;
+            }
+            if (in_tool_block) {
+                tool_blocks_valid = false;
+            } else {
+                in_tool_block = true;
+                cur_tool_body.clear();
+            }
+            tool_raw_buf += tok.decode_token(next_tok);
+            return true;
+        }
+        if (in_tool && tool_call_close_id >= 0 && next_tok == tool_call_close_id) {
+            if (!utf8_pending.empty()) {
+                tool_raw_buf += utf8_pending;
+                if (in_tool_block) cur_tool_body += utf8_pending;
+                utf8_pending.clear();
+            }
+            tool_raw_buf += tok.decode_token(next_tok);
+            if (in_tool_block) {
+                raw_tool_bodies.push_back(std::move(cur_tool_body));
+                cur_tool_body.clear();
+                in_tool_block = false;
+            } else {
+                tool_blocks_valid = false;
+            }
+            return true;
         }
         utf8_pending += tok.decode_token(next_tok);
         const std::string ready = drain_valid_utf8(utf8_pending);
@@ -562,7 +632,17 @@ void handle_chat_completions(int fd,
                 return send_delta_text(/*reasoning=*/true, ready);
             }
             if (in_tool) {
-                tool_buf += ready;
+                tool_raw_buf += ready;
+                if (in_tool_block) {
+                    cur_tool_body += ready;
+                } else {
+                    for (char c : ready) {
+                        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                            tool_blocks_valid = false;
+                            break;
+                        }
+                    }
+                }
                 return true;
             }
             std::string safe_out;
@@ -638,16 +718,38 @@ void handle_chat_completions(int fd,
 
     std::vector<ParsedToolCall> calls;
     if (in_tool) {
-        if (parse_tool_calls(tool_buf, calls)) {
+        if (!utf8_pending.empty()) {
+            tool_raw_buf += utf8_pending;
+            if (in_tool_block) cur_tool_body += utf8_pending;
+            utf8_pending.clear();
+        }
+        bool parsed_ok = false;
+        if (tool_call_close_id >= 0) {
+            if (tool_blocks_valid && !in_tool_block && !raw_tool_bodies.empty()) {
+                parsed_ok = true;
+                for (const auto& body : raw_tool_bodies) {
+                    ParsedToolCall call;
+                    if (!parse_tool_call_body(body, call, &tool_schemas)) {
+                        parsed_ok = false;
+                        calls.clear();
+                        break;
+                    }
+                    calls.push_back(std::move(call));
+                }
+            }
+        } else {
+            parsed_ok = parse_tool_calls(tool_raw_buf, calls, &tool_schemas);
+        }
+        if (parsed_ok) {
             finish_reason = "tool_calls";
         } else if (client_alive) {
             // Malformed or cut-off call: return the raw text instead of dropping it.
-            send_delta_text(/*reasoning=*/false, tool_buf);
+            send_delta_text(/*reasoning=*/false, tool_raw_buf);
         }
     }
     auto tool_call_json = [&](size_t i, bool with_index) {
         return std::string("{") + (with_index ? "\"index\":" + std::to_string(i) + "," : std::string()) +
-               "\"id\":\"call_" + std::to_string(seq_no) + "_" + std::to_string(i) +
+               "\"id\":\"call_" + std::to_string(created) + "_" + std::to_string(seq_no) + "_" + std::to_string(i) +
                "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(calls[i].name) +
                "\",\"arguments\":\"" + json_escape(calls[i].arguments_json) + "\"}}";
     };

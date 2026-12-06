@@ -13,6 +13,8 @@ struct ToolCall {
     std::string name;
     // (key, value text) in call order; strings are unquoted, other values are JSON text.
     std::vector<std::pair<std::string, std::string>> args;
+    std::string id{};       // optional call ID for matching tool responses
+    bool has_id{false};
 };
 
 struct ChatMessage {
@@ -20,6 +22,8 @@ struct ChatMessage {
     std::string content;
     std::string reasoning_content;  // optional assistant thinking
     std::vector<ToolCall> tool_calls{};  // assistant turns only
+    std::string tool_call_id{};     // tool turns only: matches assistant tool_calls[].id
+    bool has_tool_call_id{false};
 };
 
 struct ChatOptions {

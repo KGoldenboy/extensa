@@ -5,6 +5,7 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
@@ -3459,8 +3460,82 @@ void test_top3_json_schema_grammar() {
 
 }  // namespace
 
+void test_tool_calling() {
+    using namespace extensa::server;
+    // py_json: Python spacing, order and string bytes kept
+    EXTENSA_ASSERT(py_json("{\"b\":1,\"a\":[1,2], \"s\":\"x, y: z\"}") == "{\"b\": 1, \"a\": [1, 2], \"s\": \"x, y: z\"}");
+    // raw array elements keep the client's key order (json::Value would sort them)
+    std::vector<std::string> el;
+    EXTENSA_ASSERT(raw_top_level_array(R"({"model":"m","tools":[{"type":"function"},{"z":1,"a":2}],"x":1})", "tools", el));
+    EXTENSA_ASSERT(el.size() == 2 && el[1] == R"({"z":1,"a":2})");
+    std::vector<std::string> none;
+    EXTENSA_ASSERT(!raw_top_level_array(R"({"model":"m"})", "tools", none));
+    // history arguments: strings unquoted, other values as json.dumps text
+    std::vector<std::pair<std::string, std::string>> args;
+    EXTENSA_ASSERT(tool_call_prompt_args(R"({"city":"Istanbul","days":3,"o":{"a":true}})", args));
+    EXTENSA_ASSERT(args.size() == 3 && args[0].second == "Istanbul" && args[1].second == "3" &&
+                   args[2].second == "{\"a\": true}");
+    std::vector<std::pair<std::string, std::string>> bad;
+    EXTENSA_ASSERT(!tool_call_prompt_args("not json", bad));
+    // model output -> tool calls
+    std::vector<ParsedToolCall> calls;
+    EXTENSA_ASSERT(parse_tool_calls(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nIstanbul\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=ping>\n</function>\n</tool_call>", calls));
+    EXTENSA_ASSERT(calls.size() == 2 && calls[0].name == "get_weather" &&
+                   calls[0].arguments_json == R"({"city":"Istanbul","days":3})" &&
+                   calls[1].name == "ping" && calls[1].arguments_json == "{}");
+    std::vector<ParsedToolCall> broken;
+    EXTENSA_ASSERT(!parse_tool_calls("<tool_call>\n<function=f>\n<parameter=a>\n1\n", broken));
+    EXTENSA_ASSERT(!parse_tool_calls("no calls here", broken));
+    std::printf("[PASS] tool_calling helpers (ordered JSON, history args, output parser)\n");
+
+    // Rendered prompt text must equal encoding_qwen4.py's render_string for the same conversation.
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
+    }
+    if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
+        std::printf("[SKIP] tool_calling prompt parity (set EXTENSA_TEST_MODEL_DIR to enable)\n");
+        return;
+    }
+    extensa::tokenizer::Qwen4Tokenizer tok;
+    std::string err;
+    EXTENSA_ASSERT_MSG(tok.load(model_dir, err), err.c_str());
+    extensa::tokenizer::ChatMessage user;
+    user.role = "user";
+    user.content = "Weather in Istanbul?";
+    extensa::tokenizer::ChatMessage asst;
+    asst.role = "assistant";
+    extensa::tokenizer::ToolCall tc;
+    tc.name = "get_weather";
+    EXTENSA_ASSERT(tool_call_prompt_args(R"({"city":"Istanbul","days":3})", tc.args));
+    asst.tool_calls.push_back(tc);
+    extensa::tokenizer::ChatMessage tool_msg;
+    tool_msg.role = "tool";
+    tool_msg.content = "sunny";
+    extensa::tokenizer::ChatOptions opts;
+    opts.reasoning_effort = "low";
+    opts.tools.push_back(py_json(
+        R"({"type":"function","function":{"name":"get_weather","description":"Get current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})"));
+    const std::string with_tools = tok.decode(tok.encode_chat({user, asst, tool_msg}, opts));
+    const std::string expected_tools = "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Istanbul?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nIstanbul\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>assistant\n<think>";
+    if (with_tools != expected_tools) {
+        std::fprintf(stderr, "--- got\n%s\n--- expected\n%s\n", with_tools.c_str(), expected_tools.c_str());
+    }
+    EXTENSA_ASSERT_MSG(with_tools == expected_tools, "tool prompt differs from encoding_qwen4.py");
+    opts.tools.clear();
+    const std::string plain = tok.decode(tok.encode_chat({user}, opts));
+    EXTENSA_ASSERT_MSG(plain == "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nWeather in Istanbul?<|im_end|>\n<|im_start|>assistant\n<think>", "plain prompt differs from encoding_qwen4.py");
+    std::printf("[PASS] tool_calling prompt text matches encoding_qwen4.py (tools, history call, tool result)\n");
+}
+
 int main() {
     test_json();
+    test_tool_calling();
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
     test_stage1_fixes();

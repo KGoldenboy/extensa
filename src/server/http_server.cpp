@@ -1,6 +1,7 @@
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
 
 #include "extensa/core/json.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
@@ -274,6 +275,22 @@ void handle_chat_completions(int fd,
         if (const auto* rc = m.get("reasoning_content"); rc && rc->is_string()) {
             cm.reasoning_content = rc->as_string();
         }
+        if (const auto* tcs = m.get("tool_calls"); tcs && tcs->is_array()) {
+            for (const auto& tc : tcs->as_array()) {
+                const auto* fn = tc.is_object() ? tc.get("function") : nullptr;
+                const auto* name = (fn && fn->is_object()) ? fn->get("name") : nullptr;
+                const auto* args = (fn && fn->is_object()) ? fn->get("arguments") : nullptr;
+                tokenizer::ToolCall call;
+                if (!name || !name->is_string() || (args && !args->is_string()) ||
+                    !tool_call_prompt_args(args ? args->as_string() : std::string_view{}, call.args)) {
+                    send_json_response(fd, 400, "Bad Request",
+                                       R"({"error":{"message":"invalid tool_calls entry: function.name and a JSON-object string function.arguments are required","type":"invalid_request_error"}})");
+                    return;
+                }
+                call.name = name->as_string();
+                cm.tool_calls.push_back(std::move(call));
+            }
+        }
         msgs.push_back(std::move(cm));
     }
 
@@ -337,6 +354,30 @@ void handle_chat_completions(int fd,
             chat_opts.reasoning_effort = "off";
         }
     }
+
+    // OpenAI `tools`: rendered into the system turn; `tool_choice: "none"` hides them.
+    // shortcut: a named tool_choice is not forced, only "none" is honored; add forcing if a client needs it.
+    if (const auto* tl = root.get("tools"); tl && tl->is_array() && !tl->as_array().empty()) {
+        const auto* choice = root.get("tool_choice");
+        const bool hide = choice && choice->is_string() && choice->as_string() == "none";
+        if (!hide) {
+            std::vector<std::string> raw;
+            bool ok = raw_top_level_array(body, "tools", raw) && raw.size() == tl->as_array().size();
+            for (size_t i = 0; ok && i < raw.size(); ++i) {
+                const auto& t = tl->as_array()[i];
+                const auto* ty = t.is_object() ? t.get("type") : nullptr;
+                const auto* fn = t.is_object() ? t.get("function") : nullptr;
+                ok = ty && ty->is_string() && ty->as_string() == "function" && fn && fn->is_object();
+                if (ok) chat_opts.tools.push_back(py_json(raw[i]));
+            }
+            if (!ok) {
+                send_json_response(fd, 400, "Bad Request",
+                                   R"({"error":{"message":"each tools entry must be {\"type\":\"function\",\"function\":{...}}","type":"invalid_request_error"}})");
+                return;
+            }
+        }
+    }
+    const bool tools_enabled = !chat_opts.tools.empty();
 
     // Parse OpenAI `response_format` (`json_object` or `json_schema`) for grammar-guided speculation!
     std::unique_ptr<JsonGrammarRunner> grammar_runner;
@@ -460,6 +501,10 @@ void handle_chat_completions(int fd,
     }
 
     std::string full_reasoning;
+    // With tools on, everything from the <tool_call> control token on is held back and parsed at the end.
+    const int32_t tool_call_open_id = tools_enabled ? tok.special_id("<tool_call>") : -1;
+    bool in_tool = false;
+    std::string tool_buf;
     std::string full_content;
     std::string utf8_pending;
     StopSequenceFilter stop_filter(std::move(stop_seqs));
@@ -504,11 +549,21 @@ void handle_chat_completions(int fd,
             in_think = true;
             return true;
         }
+        if (!in_think && !in_tool && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
+            std::string held;
+            stop_filter.flush(held);
+            if (!held.empty() && !send_delta_text(/*reasoning=*/false, held)) return false;
+            in_tool = true;
+        }
         utf8_pending += tok.decode_token(next_tok);
         const std::string ready = drain_valid_utf8(utf8_pending);
         if (!ready.empty()) {
             if (in_think) {
                 return send_delta_text(/*reasoning=*/true, ready);
+            }
+            if (in_tool) {
+                tool_buf += ready;
+                return true;
             }
             std::string safe_out;
             const bool matched_stop = stop_filter.push(ready, safe_out);
@@ -581,6 +636,35 @@ void handle_chat_completions(int fd,
         }
     }
 
+    std::vector<ParsedToolCall> calls;
+    if (in_tool) {
+        if (parse_tool_calls(tool_buf, calls)) {
+            finish_reason = "tool_calls";
+        } else if (client_alive) {
+            // Malformed or cut-off call: return the raw text instead of dropping it.
+            send_delta_text(/*reasoning=*/false, tool_buf);
+        }
+    }
+    auto tool_call_json = [&](size_t i, bool with_index) {
+        return std::string("{") + (with_index ? "\"index\":" + std::to_string(i) + "," : std::string()) +
+               "\"id\":\"call_" + std::to_string(seq_no) + "_" + std::to_string(i) +
+               "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(calls[i].name) +
+               "\",\"arguments\":\"" + json_escape(calls[i].arguments_json) + "\"}}";
+    };
+    if (stream && client_alive) {
+        for (size_t i = 0; i < calls.size(); ++i) {
+            const std::string chunk =
+                "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[" + tool_call_json(i, true) +
+                "]},\"finish_reason\":null}]}";
+            if (!send_sse_chunk(fd, chunk)) {
+                client_alive = false;
+                break;
+            }
+        }
+    }
+
     const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     const uint64_t sr = engine.stats().spec_rounds - spec_rounds_before;
     const uint64_t sa = engine.stats().spec_accepted - spec_acc_before;
@@ -614,7 +698,17 @@ void handle_chat_completions(int fd,
             send_sse_done(fd);
         }
     } else {
-        std::string msg_json = "{\"role\":\"assistant\",\"content\":\"" + json_escape(full_content) + "\"";
+        std::string msg_json = "{\"role\":\"assistant\",\"content\":" +
+                               ((calls.empty() || !full_content.empty()) ? "\"" + json_escape(full_content) + "\""
+                                                                        : std::string("null"));
+        if (!calls.empty()) {
+            msg_json += ",\"tool_calls\":[";
+            for (size_t i = 0; i < calls.size(); ++i) {
+                if (i > 0) msg_json += ",";
+                msg_json += tool_call_json(i, false);
+            }
+            msg_json += "]";
+        }
         if (!full_reasoning.empty()) {
             msg_json += ",\"reasoning_content\":\"" + json_escape(full_reasoning) + "\"";
         }

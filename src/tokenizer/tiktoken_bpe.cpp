@@ -314,6 +314,33 @@ std::vector<int32_t> Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>&
     // 1. Default system turn with reasoning effort
     ids.push_back(im_start);
     push_ord("system\nReasoning effort is set to " + opts.reasoning_effort + ".");
+    // Each piece below is its own segment in encoding_qwen4.py; tokenize them separately so BPE
+    // never merges across a segment boundary.
+    auto push_sp = [&](std::string_view s) {
+        const auto v = encode(s, /*allow_special=*/true);
+        ids.insert(ids.end(), v.begin(), v.end());
+    };
+    if (!opts.tools.empty()) {
+        push_sp("\n\n");
+        push_sp(
+            "# Tools\n\n"
+            "You may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>\n");
+        for (const auto& t : opts.tools) {
+            push_ord(t);
+            push_sp("\n");
+        }
+        push_sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        push_sp("<tool_call>\n");
+        push_ord(
+            "<function={function-name}>\n"
+            "<parameter={parameter-name}>\n"
+            "{parameter-value}\n"
+            "</parameter>\n"
+            "</function>\n");
+        push_sp("</tool_call>");
+    }
     ids.push_back(im_end);
     push_ord("\n");
 
@@ -346,6 +373,16 @@ std::vector<int32_t> Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>&
             push_ord(rc);
             ids.push_back(think_c);
             push_ord(body);
+            for (const auto& tc : m.tool_calls) {
+                push_sp("<tool_call>\n");
+                std::string call_body = "<function=" + tc.name + ">\n";
+                for (const auto& [k, v] : tc.args) {
+                    call_body += "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+                }
+                call_body += "</function>\n";
+                push_ord(call_body);
+                push_sp("</tool_call>");
+            }
             ids.push_back(im_end);
             push_ord("\n");
         } else if (role == "tool") {

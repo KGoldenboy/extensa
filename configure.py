@@ -15,6 +15,7 @@ CORE_CXX = [
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
+    "src/server/tool_calling.cpp",
 ]
 
 CORE_CU = [

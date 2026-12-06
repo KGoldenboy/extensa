@@ -4,20 +4,34 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace extensa::tokenizer {
+
+struct ToolCall {
+    std::string name;
+    // (key, value text) in call order; strings are unquoted, other values are JSON text.
+    std::vector<std::pair<std::string, std::string>> args;
+    std::string id{};       // optional call ID for matching tool responses
+    bool has_id{false};
+};
 
 struct ChatMessage {
     std::string role;               // "system", "developer", "user", "assistant", "tool"
     std::string content;
     std::string reasoning_content;  // optional assistant thinking
+    std::vector<ToolCall> tool_calls{};  // assistant turns only
+    std::string tool_call_id{};     // tool turns only: matches assistant tool_calls[].id
+    bool has_tool_call_id{false};
 };
 
 struct ChatOptions {
     std::string reasoning_effort{"high"};  // "xhigh", "high", "low", "off"
     bool add_generation_prompt{true};
     bool preserve_thinking{true};
+    // One JSON object per tool, as {"type": "function", "function": {...}} with Python json.dumps spacing.
+    std::vector<std::string> tools;
 };
 
 // Native C++20 tiktoken BPE tokenizer with PCRE2-JIT Unicode pre-tokenization

@@ -308,25 +308,105 @@ std::vector<int32_t> Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>&
     const int32_t im_end = special_id("<|im_end|>");
     const int32_t think_o = special_id("<think>");
     const int32_t think_c = special_id("</think>");
+    const int32_t tool_call_o = special_id("<tool_call>");
+    const int32_t tool_call_c = special_id("</tool_call>");
 
     auto push_ord = [&](std::string_view s) { encode_ordinary(s, ids); };
+    auto push_ctrl = [&](int32_t id, std::string_view fallback) {
+        if (id >= 0) ids.push_back(id);
+        else push_ord(fallback);
+    };
 
     // 1. Default system turn with reasoning effort
     ids.push_back(im_start);
     push_ord("system\nReasoning effort is set to " + opts.reasoning_effort + ".");
+    // Each piece below matches its own EncodeSegment in encoding_qwen4.py so BPE never merges
+    // across a segment boundary.
+    if (!opts.tools.empty()) {
+        push_ord("\n\n");
+        push_ord(
+            "# Tools\n\n"
+            "You may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>\n");
+        for (const auto& t : opts.tools) {
+            push_ord(t);
+            push_ord("\n");
+        }
+        push_ord("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        push_ctrl(tool_call_o, "<tool_call>");
+        push_ord("\n");
+        push_ord(
+            "<function={function-name}>\n"
+            "<parameter={parameter-name}>\n"
+            "{parameter-value}\n"
+            "</parameter>\n"
+            "</function>\n");
+        push_ctrl(tool_call_c, "</tool_call>");
+    }
     ids.push_back(im_end);
     push_ord("\n");
 
+    // Reorder each consecutive run of `tool` messages to match the preceding assistant's
+    // `tool_calls` order by `tool_call_id == tool_calls[].id` (mirrors encoding_qwen4.py).
+    // Any run with an unknown or missing id is kept untouched; duplicate ids are stable.
+    std::vector<size_t> order;
+    order.reserve(messages.size());
+    {
+        std::unordered_map<std::string, size_t> id_pos;
+        size_t i = 0;
+        const size_t n = messages.size();
+        while (i < n) {
+            const std::string& r = messages[i].role;
+            if (r == "assistant") {
+                id_pos.clear();
+                for (size_t pos = 0; pos < messages[i].tool_calls.size(); ++pos) {
+                    const auto& tc = messages[i].tool_calls[pos];
+                    if (tc.has_id) id_pos.emplace(tc.id, pos + 1);
+                }
+                order.push_back(i++);
+                continue;
+            }
+            if (r != "tool") {
+                order.push_back(i++);
+                continue;
+            }
+            const size_t run_start = i;
+            bool unresolved = false;
+            std::vector<std::pair<size_t, size_t>> run;
+            while (i < n && messages[i].role == "tool") {
+                if (!messages[i].has_tool_call_id) {
+                    unresolved = true;
+                } else {
+                    auto it = id_pos.find(messages[i].tool_call_id);
+                    if (it == id_pos.end()) {
+                        unresolved = true;
+                    } else {
+                        run.emplace_back(it->second, i);
+                    }
+                }
+                ++i;
+            }
+            if (unresolved) {
+                for (size_t k = run_start; k < i; ++k) order.push_back(k);
+            } else {
+                std::stable_sort(run.begin(), run.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (const auto& [_, idx] : run) order.push_back(idx);
+            }
+        }
+    }
+
     int last_user = -1;
     if (!opts.preserve_thinking) {
-        for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
-            if (messages[i].role == "user") last_user = i;
+        for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+            if (messages[order[i]].role == "user") last_user = i;
         }
     }
 
     // 2. Render each message with strict allow_special=false on message data
-    for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
-        const auto& m = messages[i];
+    for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+        const auto& m = messages[order[i]];
         const std::string role = (m.role == "developer") ? "system" : m.role;
         if (role == "system" || role == "user") {
             ids.push_back(im_start);
@@ -346,6 +426,17 @@ std::vector<int32_t> Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>&
             push_ord(rc);
             ids.push_back(think_c);
             push_ord(body);
+            for (const auto& tc : m.tool_calls) {
+                push_ctrl(tool_call_o, "<tool_call>");
+                push_ord("\n");
+                std::string call_body = "<function=" + tc.name + ">\n";
+                for (const auto& [k, v] : tc.args) {
+                    call_body += "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+                }
+                call_body += "</function>\n";
+                push_ord(call_body);
+                push_ctrl(tool_call_c, "</tool_call>");
+            }
             ids.push_back(im_end);
             push_ord("\n");
         } else if (role == "tool") {

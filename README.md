@@ -9,7 +9,7 @@
 
 [`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) is over **4× larger** than the 8 GB of VRAM on a laptop RTX 5060: 16.9 GiB of MoE experts (even in NVFP4) plus a 19.1 GiB embedding table. Most inference engines either refuse to load it or crawl at around 10 tok/s while waiting on the CPU.
 
-**Extensa** is a C++20 and CUDA inference engine built from scratch for everyday 8 GB+ consumer GPUs, with no Python runtime and no weight conversion. Named after Descartes' *res extensa*, it coordinates your GPU, system RAM, CPU cores, and NVMe SSD as a single pipeline to run raw Hugging Face safetensors at interactive speed, complete with an OpenAI-compatible server, structured JSON output, and automatic idle sleep.
+**Extensa** is a C++20 and CUDA inference engine built from scratch for everyday 8 GB+ consumer GPUs, with no Python runtime and no weight conversion. Named after Descartes' *res extensa*, it coordinates your GPU, system RAM, CPU cores, and NVMe SSD as a single pipeline to run raw Hugging Face safetensors at interactive speed, complete with an OpenAI-compatible server, tool calling, structured JSON output, and automatic idle sleep.
 
 | **112-128 tok/s chat** | **1,845 tok/s prefill** | **128K+ context** | **0.019 KLD fidelity** |
 | :---: | :---: | :---: | :---: |
@@ -27,7 +27,7 @@ Most high-speed LLM engines assume a 24–128 GB datacenter card. Extensa is eng
 - **8–10× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **112–128 tok/s** in real interactive `T=0.7` chat (and **147–213 tok/s** on GSM8K/code/JSON) at **128K context** on an 8 GB RTX 5060 Laptop (`3,184 / 10,240` hot experts in VRAM) — **8–10× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **2×+ faster** than even 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **50×+ faster** on prompt prefill (`1,706–1,845` vs `~30 tok/s`). Auto-scales automatically to 16–128 GB Blackwell GPUs (bulk-loading all `10,240` experts into VRAM on 24 GB+ cards with zero CPU misses!).
 - **Gives 100% of your GPU back when idle:** Pass `--idle-sleep 300` and Extensa tears down its CUDA context (`0 MiB` VRAM via `cudaDeviceReset()`) and releases host expert RAM while `/health` stays responsive (`"sleeping": true`), transparently reloading on the next request via sequential shard streaming with per-shard page-cache eviction (zero swap storm on 32 GB laptops).
 - **Elastic 128K+ context & Radix Prefix Cache:** Demand-paged INT8 KV pages borrow tail VRAM slots only as your conversation grows, spill cold pages to pinned host RAM backed by a compact VRAM-resident pooled QSA indexer, and deduplicate multi-turn / system-prompt KV pages across branching chats in an SGLang-style **Radix Prefix Cache** (`1.5 GiB` unique RAM cap).
-- **Drop-in OpenAI-compatible server + Structured JSON Outputs:** Streaming SSE `/v1/chat/completions`, `<think>` reasoning separation, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), `developer` role, exact SSE `stop` sequence filtering, OpenAI `response_format` (`json_object` & `json_schema`) with **0.00 ms grammar-forced speculation** (keeping `<think>` unconstrained), live `/metrics` JSON telemetry, and constant-time Bearer token auth (`--api-key-file`).
+- **Drop-in OpenAI-compatible server + Tool Calling & Structured JSON Outputs:** Streaming SSE `/v1/chat/completions`, `<think>` reasoning separation, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), `developer` role, OpenAI `tools` / `tool_calls` (streaming and non-streaming with schema-aware typing), exact SSE `stop` sequence filtering, OpenAI `response_format` (`json_object` & `json_schema`) with **0.00 ms grammar-forced speculation** (keeping `<think>` unconstrained), live `/metrics` JSON telemetry, and constant-time Bearer token auth (`--api-key-file`).
 
 ---
 
@@ -37,12 +37,12 @@ Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usabl
 
 | Engine | Hardware | VRAM | Everyday Decode (`c=1`) | Prefill | Notes |
 |---|---|---:|---:|---:|---|
-| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **112–128 tok/s** interactive<br>(`147–213` GSM8K/code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | **`0.019` KLD** (`0.0009` p50) · **128K ctx** · `52/52` tests pass |
+| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **112–128 tok/s** interactive<br>(`147–213` GSM8K/code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | **`0.019` KLD** (`0.0009` p50) · **128K ctx** · `54/54` tests pass |
 | `llama.cpp` (`UD-IQ2_XXS` 2-bit) | RTX 5060 Laptop | 8 GB | 44–51 tok/s | ~100–200 tok/s | Heavy 2-bit quantization loss, short context |
 | `llama.cpp` (`Q4_K_XL` 4-bit hybrid) | RTX 5060 / 5060 Ti | 8–16 GB | 10–15 tok/s | 25–35 tok/s | Full 4-bit quality, bottlenecked by CPU MoE offload |
 | `vLLM` / `SGLang` | Datacenter / 24 GB+ | 24–80 GB | 50–160 tok/s | fast | Multi-user serving engines; cannot load on 8–16 GB GPUs |
 
-> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat runs **112–128 tok/s** (`112.3` technical prose, `125.3` C++20, `128.3` chat, `147.3` GSM8K) via exact Leviathan-Chen & Sun et al. Block Verification, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code; `+11.1%` cold-start boost via prompt-seeded warm-start), verbatim code edits hit **198.8 tok/s** via `V=16` Suffix Automaton matching, and greedy code/JSON peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prefill (`+24.8%` on 51.6K spilled-KV prefill via VRAM pooled QSA indexing), **`0.019` mean / `0.0009` median KL-divergence** vs raw unquantized BF16 dense (`100%` reference top-1 in top-5 over 322 mixed code/prose/JSON tokens), `52/52` unit & GPU/Vulkan parity tests passing, and **0 MiB** VRAM when idle-sleeping.
+> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat runs **112–128 tok/s** (`112.3` technical prose, `125.3` C++20, `128.3` chat, `147.3` GSM8K) via exact Leviathan-Chen & Sun et al. Block Verification, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code; `+11.1%` cold-start boost via prompt-seeded warm-start), verbatim code edits hit **198.8 tok/s** via `V=16` Suffix Automaton matching, and greedy code/JSON peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prefill (`+24.8%` on 51.6K spilled-KV prefill via VRAM pooled QSA indexing), **`0.019` mean / `0.0009` median KL-divergence** vs raw unquantized BF16 dense (`100%` reference top-1 in top-5 over 322 mixed code/prose/JSON tokens), `54/54` unit & GPU/Vulkan parity tests passing, and **0 MiB** VRAM when idle-sleeping.
 
 ---
 
@@ -102,7 +102,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 # Inspect model shards, VRAM budget, and expert slot allocation
 ./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4 --ctx 16384
 
-# Run unit & GPU/Vulkan kernel parity tests (52/52)
+# Run unit & GPU/Vulkan kernel parity tests (54/54)
 ./build/extensa-test
 ```
 
@@ -181,7 +181,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 - `EXTENSA_DISABLE_THP_PIN` — Set to `1` to disable 2 MiB THP pinned host arena registration
 
 ### HTTP Endpoints
-- `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)
+- `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, `tools` / `tool_calls` & `tool` messages, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)
 - `GET /v1/models` — Active model metadata (non-blocking fast path)
 - `GET /metrics` — Live JSON telemetry: active expert slots, overall & decode-only expert hit rates, speculative acceptance / Branch B wins / grammar-forced tokens, and Radix Prefix Cache deduplication stats
 - `GET /health` · `GET /` — Non-blocking health & sleep-state probe (never blocks during prefill, generation, or sleep)
@@ -199,9 +199,9 @@ extensa/
 │   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, 2 MiB THP/VRAM arenas, Radix Prefix Cache, io_uring PLE
 │   ├── ops/                     # sm_120a/89/86 Q6_32/FP8/NVFP4 CUDA kernels, Philox RNG, AVX-VNNI CPU MoE & Vulkan iGPU shaders
 │   ├── tokenizer/               # Native tiktoken.model BPE + PCRE2-JIT pretokenizer + chat framing
-│   ├── server/                  # Non-blocking OpenAI HTTP/SSE server, JSON Schema PDA grammar, exact SSE stop filter, /metrics & idle-sleep
+│   ├── server/                  # Non-blocking OpenAI HTTP/SSE server, tool calling, JSON Schema PDA grammar, exact SSE stop filter, /metrics & idle-sleep
 │   └── models/qwen4_moe/        # Qwen4-35B-A3B engine, GDN/QSA/HC ops, ReplaySSM, O(1) SAM, tree verify, elastic KV & DFlash2
-└── tests/                       # C++20/CUDA/Vulkan unit & numerical parity test suite (build/extensa-test, 52/52)
+└── tests/                       # C++20/CUDA/Vulkan unit & numerical parity test suite (build/extensa-test, 54/54)
 ```
 
 ---

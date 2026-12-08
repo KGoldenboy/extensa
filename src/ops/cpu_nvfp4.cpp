@@ -315,7 +315,9 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
     const int32_t* xb_p[K];
     const float* xs_p[K];
     __m256 a0[K], a1[K];
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 4
+#endif
     for (uint32_t k = 0; k < K; ++k) {
         const uint32_t tok = tok_ids[k];
         xe_p[k] = x_even_base + static_cast<size_t>(tok) * x_stride_b;
@@ -337,7 +339,9 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
         const __m256i u0b_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0b, 4), kMask0F));
         const __m256 wsc0 = decode_ue4m3_x8_avx2(s0 + g);
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 4
+#endif
         for (uint32_t k = 0; k < K; ++k) {
             const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u));
             const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u));
@@ -358,7 +362,9 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
         const __m256i u1b_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1b, 4), kMask0F));
         const __m256 wsc1 = decode_ue4m3_x8_avx2(s1 + g);
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 4
+#endif
         for (uint32_t k = 0; k < K; ++k) {
             const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u));
             const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u));
@@ -370,7 +376,9 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
             a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc1, xsc), a1[k]);
         }
     }
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 4
+#endif
     for (uint32_t k = 0; k < K; ++k) {
         out0[k] = hsum_m256(a0[k]);
         out1[k] = hsum_m256(a1[k]);

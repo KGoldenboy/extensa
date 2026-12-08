@@ -60,6 +60,44 @@ __global__ void bf16_to_fp8_rowwise_kernel(const __nv_bfloat16* __restrict__ src
     }
 }
 
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
+    return __uint_as_float(static_cast<uint32_t>(e) << 23);
+}
+
+// Block-32 OCP MXFP8 quantization: 1 warp (32 lanes) per 32-element block along K.
+// Uses ceil power-of-two UE8M0 scale so |v * inv_sc| <= 448.0f with zero overflow clipping.
+__global__ void bf16_to_mxfp8_block32_kernel(const __nv_bfloat16* __restrict__ src,
+                                             uint8_t* __restrict__ dst_fp8,
+                                             uint8_t* __restrict__ dst_scales,
+                                             uint64_t total_blocks) {
+    const uint64_t blk = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (blk >= total_blocks) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t idx = (blk << 5) + lane;
+
+    const float v = __bfloat162float(src[idx]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
+    }
+
+    uint8_t e_byte = 127u;  // 2^0 = 1.0f for all-zero blocks
+    uint8_t q = 0u;
+    if (amax > 0.0f) {
+        const float ratio = fmaxf(amax * (1.0f / kFp8E4M3Max), 1e-30f);
+        const int e_i = max(1, min(253, static_cast<int>((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
+        e_byte = static_cast<uint8_t>(e_i);
+        const float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
+        q = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
+    }
+
+    dst_fp8[idx] = q;
+    if (lane == 0u) {
+        dst_scales[blk] = e_byte;
+    }
+}
+
 }  // namespace
 
 bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
@@ -75,6 +113,30 @@ bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
         err = std::string("bf16_to_fp8_rowwise_kernel launch failed: ") + cudaGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
+                                    uint8_t* dst_fp8_dev,
+                                    uint8_t* dst_scales_dev,
+                                    uint32_t rows,
+                                    uint32_t cols,
+                                    std::string& err) {
+    if (rows == 0 || cols == 0) return true;
+    if ((cols & 31u) != 0) {
+        err = "quantize_bf16_to_mxfp8_block32 requires cols % 32 == 0";
+        return false;
+    }
+    constexpr uint32_t kThreads = 256u;  // 8 warps = 8 blocks of 32 elements per CTA
+    const uint64_t total_blocks = static_cast<uint64_t>(rows) * (cols >> 5);
+    const uint32_t grid = static_cast<uint32_t>((total_blocks + 7ull) >> 3);
+    bf16_to_mxfp8_block32_kernel<<<grid, kThreads>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_fp8_dev, dst_scales_dev, total_blocks);
+    const cudaError_t st = cudaGetLastError();
+    if (st != cudaSuccess) {
+        err = std::string("bf16_to_mxfp8_block32_kernel launch failed: ") + cudaGetErrorString(st);
         return false;
     }
     return true;

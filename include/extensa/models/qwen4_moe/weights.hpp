@@ -84,9 +84,9 @@ struct LayerWeights {
 
     // Shared expert + router
     uint16_t* router_gate{nullptr};         // BF16 [256, 2048]
-    ops::Fp8Matrix shared_gate;             // [512, 2048]
-    ops::Fp8Matrix shared_up;               // [512, 2048]
-    ops::Fp8Matrix shared_down;             // [2048, 512]
+    ops::MxFp8Matrix shared_gate;           // [512, 2048] Block-32 MXFP8 (E4M3 + UE8M0)
+    ops::MxFp8Matrix shared_up;             // [512, 2048] Block-32 MXFP8 (E4M3 + UE8M0)
+    ops::MxFp8Matrix shared_down;           // [2048, 512] Block-32 MXFP8 (E4M3 + UE8M0)
     uint16_t* shared_expert_gate{nullptr};  // BF16 [1, 2048]
 };
 

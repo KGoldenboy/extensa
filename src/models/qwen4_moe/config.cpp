@@ -92,10 +92,13 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     p.q4_kv = q4_kv;
     p.headroom_vram_bytes = headroom_mib << 20;
 
-    // Exact dense weight bytes: GDN, QSA, PLE & lm_head in Q6_32 (25/32 B/w = 0.78125 B/w, lower MSE than FP8!)
-    // HC & shared experts stay in FP8 for fused zero-barrier TC kernels.
+    // Exact dense weight bytes: GDN, QSA, PLE & lm_head in Q6_32 (25/32 B/w = 0.78125 B/w, lower MSE than FP8!),
+    // shared experts in Block-32 MXFP8 (33/32 B/w = 1.03125 B/w, +3.75 MiB vs per-row FP8),
+    // and HC up projections in FP8 for fused zero-barrier TC kernels.
     const uint64_t q6_num = fp8_dense ? 25ull : 64ull;
     const uint64_t q6_den = 32ull;
+    const uint64_t mxfp8_num = fp8_dense ? 33ull : 64ull;
+    const uint64_t mxfp8_den = 32ull;
     const uint64_t q_mult = fp8_dense ? 1 : 2;
     const uint64_t gdn_mat = (static_cast<uint64_t>(S::kNumGdnLayers) *
                              (S::kGdnQkvDim + S::kGdnValDim + S::kGdnValDim) * S::kHiddenSize * q6_num) / q6_den;
@@ -104,8 +107,8 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t hc_mat = static_cast<uint64_t>(S::kNumLayers * 2 + 1) *
                             ((S::kHcLowRank * S::kHcStreamDim * q6_num) / q6_den +
                              (S::kHcLowRank * S::kHcStreamDim * q_mult));
-    const uint64_t shared_mat = static_cast<uint64_t>(S::kNumLayers) *
-                                (3 * S::kSharedInter * S::kHiddenSize) * q_mult;
+    const uint64_t shared_mat = (static_cast<uint64_t>(S::kNumLayers) *
+                                 (3 * S::kSharedInter * S::kHiddenSize) * mxfp8_num) / mxfp8_den;
     const uint64_t lm_head_mat = (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * q6_num) / q6_den;
     // Tightened small BF16/F32 tensors (actual used 81.00 MiB -> 82 MiB, Stage 4 R3 reclaims 6 MiB!)
     const uint64_t small_bf16_and_scales = fp8_dense ? (82ull << 20) : (128ull << 20);
@@ -151,7 +154,7 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
                 dev.cc_major, dev.cc_minor, dev.sm_count,
                 gib(dev.vram_total_bytes), gib(dev.vram_free_bytes),
                 mib(dev.l2_cache_bytes), mib(dev.max_persisting_l2_bytes));
-    std::printf("  [VRAM] Dense weights (%s):    %6.2f GiB\n", p.fp8_dense ? "Q6/FP8" : "BF16", gib(p.dense_vram_bytes));
+    std::printf("  [VRAM] Dense weights (%s): %6.2f GiB\n", p.fp8_dense ? "Q6/MXFP8" : "BF16", gib(p.dense_vram_bytes));
     std::printf("  [VRAM] GDN state (FP32, L2-fit):  %6.1f MiB (constant at any ctx)\n", mib(p.gdn_state_vram_bytes));
     std::printf("  [VRAM] QSA KV @ %uK (elastic):   %6.1f MiB static (on-demand 1K pages + host cold spill)\n",
                 p.ctx_tokens / 1024, mib(p.qsa_kv_vram_bytes));

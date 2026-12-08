@@ -119,6 +119,36 @@ struct StagingUploader {
         return ops::quantize_bf16_to_fp8_rowwise(tmp_dev, out.data, out.row_scales, expected_rows, expected_cols, err);
     }
 
+    bool load_mxfp8_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
+                          ops::MxFp8Matrix& out, std::string& err) {
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[0]) != expected_rows ||
+            static_cast<uint32_t>(t->shape[1]) != expected_cols) {
+            err = "shape/dtype mismatch for " + name;
+            return false;
+        }
+        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        if (dense_bf16) {
+            out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
+            return cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err);
+        }
+
+        staging.reset();
+        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+
+        // Modular BF16 staging hook point (e.g. on-load LoRA merge) right before Block-32 MXFP8 quantization.
+        out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
+        out.scales = static_cast<uint8_t*>(vram.alloc(out.scale_bytes(), 256));
+        return ops::quantize_bf16_to_mxfp8_block32(tmp_dev, out.data, out.scales, expected_rows, expected_cols, err);
+    }
+
     bool load_nvfp4_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
                           ops::Nvfp4Matrix& out, std::string& err) {
         const TensorInfo* t = ar.find(name);
@@ -443,9 +473,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
             }
 
             if (!up.load_bf16_raw(lp + ".mlp.gate.weight", lw.router_gate, err)) return false;
-            if (!up.load_fp8_quant(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_gate, err)) return false;
-            if (!up.load_fp8_quant(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_up, err)) return false;
-            if (!up.load_fp8_quant(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter, lw.shared_down, err)) return false;
+            if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_gate, err)) return false;
+            if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_up, err)) return false;
+            if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter, lw.shared_down, err)) return false;
             if (!up.load_bf16_raw(lp + ".mlp.shared_expert_gate.weight", lw.shared_expert_gate, err)) return false;
         }
 

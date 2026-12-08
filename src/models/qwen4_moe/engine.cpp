@@ -1563,10 +1563,10 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
     if (!cuda_event_record(ev_router_, stream_, err)) return false;
 
     // 2. Queue shared expert on GPU immediately (overlaps with CPU router classification + AVX2 misses!).
-    if (!ops::gemv_fp8(lw.shared_gate, d_mixed_, d_shared_gate_, stream_, err)) return false;
-    if (!ops::gemv_fp8(lw.shared_up, d_mixed_, d_shared_up_, stream_, err)) return false;
+    if (!ops::gemv_mxfp8(lw.shared_gate, d_mixed_, d_shared_gate_, stream_, err)) return false;
+    if (!ops::gemv_mxfp8(lw.shared_up, d_mixed_, d_shared_up_, stream_, err)) return false;
     if (!kernels::swiglu(d_shared_gate_, d_shared_up_, d_shared_inter_, S::kSharedInter, stream_, err)) return false;
-    if (!ops::gemv_fp8(lw.shared_down, d_shared_inter_, d_shared_out_, stream_, err)) return false;
+    if (!ops::gemv_mxfp8(lw.shared_down, d_shared_inter_, d_shared_out_, stream_, err)) return false;
     if (!ops::gemv_bf16(lw.shared_expert_gate, d_mixed_, d_shared_gate_scalar_, 1, S::kHiddenSize, stream_, err)) return false;
     prof_end(stats_.prof_router_shared_ms);
 
@@ -2008,15 +2008,15 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             return false;
         }
     }
-    for (uint32_t off = 0u; off < batch; off += 8u) {
-        const uint32_t b = std::min<uint32_t>(8u, batch - off);
-        if (!ops::shared_expert_fused_fp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
-                                                lw.shared_expert_gate,
-                                                d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                                                d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                d_b_small_b_ + off, b, stream_, err)) {
+    for (uint32_t off = 0u; off < batch; off += 16u) {
+        const uint32_t b = std::min<uint32_t>(16u, batch - off);
+        if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                  lw.shared_expert_gate,
+                                                  d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                  d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                  reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                  d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                  d_b_small_b_ + off, b, stream_, err)) {
             return false;
         }
     }
@@ -4631,9 +4631,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         uint16_t* w_sg = d_w_bf16_primary;                                                      // 2 MiB
         uint16_t* w_su = w_sg + static_cast<size_t>(S::kSharedInter) * S::kHiddenSize;           // 2 MiB
         uint16_t* w_sd = w_su + static_cast<size_t>(S::kSharedInter) * S::kHiddenSize;           // 2 MiB
-        if (!blas_.dequant_fp8_to_bf16(lw.shared_gate, w_sg, stream_, err)) return fail();
-        if (!blas_.dequant_fp8_to_bf16(lw.shared_up, w_su, stream_, err)) return fail();
-        if (!blas_.dequant_fp8_to_bf16(lw.shared_down, w_sd, stream_, err)) return fail();
+        if (!blas_.dequant_mxfp8_to_bf16(lw.shared_gate, w_sg, stream_, err)) return fail();
+        if (!blas_.dequant_mxfp8_to_bf16(lw.shared_up, w_su, stream_, err)) return fail();
+        if (!blas_.dequant_mxfp8_to_bf16(lw.shared_down, w_sd, stream_, err)) return fail();
         // Full-batch shared_expert_gate in ONE call!
         if (!blas_.gemm_bf16_raw(lw.shared_expert_gate, d_m_mixed_bf16, d_m_shared_gate, batch, 1u, S::kHiddenSize, stream_, err))
             return fail();

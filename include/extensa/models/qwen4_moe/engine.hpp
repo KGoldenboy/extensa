@@ -2,6 +2,7 @@
 
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/core/sampling.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
@@ -25,19 +26,8 @@ class ToolChoiceRunner;
 
 namespace extensa::models::qwen4_moe {
 
-struct CancelCheck {
-    bool (*fn)(void*){nullptr};
-    void* ctx{nullptr};
-    bool is_cancelled() const { return fn && fn(ctx); }
-};
-
-struct SamplingParams {
-    float temperature{0.0f};
-    float top_p{0.95f};
-    int32_t top_k{40};
-    float repetition_penalty{1.0f};
-    uint64_t seed{42};
-};
+using ::extensa::CancelCheck;
+using ::extensa::SamplingParams;
 
 struct LayerJoinStats {
     uint64_t calls{0};

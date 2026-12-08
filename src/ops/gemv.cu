@@ -255,8 +255,16 @@ struct ExpertMetaPod {
     float down_weight_scale2;
 };
 
+__device__ __forceinline__ float gated_swiglu_act(float gv, float uv, float gate_softcap, float up_softcap) {
+    const float sig = 1.0f / (1.0f + expf(-gv));
+    const float g_eff = (gate_softcap > 0.0f) ? (tanhf(gv / gate_softcap) * gate_softcap) : gv;
+    const float u_eff = (up_softcap > 0.0f) ? (tanhf(uv / up_softcap) * up_softcap) : uv;
+    return (g_eff * sig) * u_eff;
+}
+
 // Grid: (ceil(inter_size / 8), topk), Block: (32, 8) = 256 threads (8 rows per block).
 // Caches x[hidden_size] in shared memory ONCE per block, loads 16B (2 groups = 32 FP4 weights) via uint4!
+template <bool HasSoftcap>
 __global__ void nvfp4_gate_up_swiglu_kernel(const uint8_t* const* __restrict__ slot_ptrs,
                                             const float* __restrict__ x,
                                             float* __restrict__ inter,
@@ -266,7 +274,9 @@ __global__ void nvfp4_gate_up_swiglu_kernel(const uint8_t* const* __restrict__ s
                                             uint64_t gate_scale_off,
                                             uint64_t up_data_off,
                                             uint64_t up_scale_off,
-                                            uint64_t meta_off) {
+                                            uint64_t meta_off,
+                                            float gate_softcap = 0.0f,
+                                            float up_softcap = 0.0f) {
     extern __shared__ float s_x[];
     const uint32_t tid = threadIdx.y * 32u + threadIdx.x;
     const float4* x_g4 = reinterpret_cast<const float4*>(x);
@@ -328,8 +338,12 @@ __global__ void nvfp4_gate_up_swiglu_kernel(const uint8_t* const* __restrict__ s
     if (lane == 0) {
         const float gv = g_acc * meta->gate_weight_scale2;
         const float uv = u_acc * meta->up_weight_scale2;
-        const float silu_g = gv / (1.0f + expf(-gv));
-        inter[static_cast<size_t>(k_idx) * inter_size + row] = silu_g * uv;
+        if constexpr (HasSoftcap) {
+            inter[static_cast<size_t>(k_idx) * inter_size + row] = gated_swiglu_act(gv, uv, gate_softcap, up_softcap);
+        } else {
+            const float silu_g = gv / (1.0f + expf(-gv));
+            inter[static_cast<size_t>(k_idx) * inter_size + row] = silu_g * uv;
+        }
     }
 }
 
@@ -1475,6 +1489,7 @@ gemv_fp8_f16in_tc_batch8_small_kernel(const uint8_t* __restrict__ w_data,
 
 // Zero-barrier Direct-FP16 Grouped NVFP4 Gate + Up + SwiGLU kernel (reads pre-converted x_f16 from L1/L2,
 // writes FP16 inter_f16 directly -> ZERO __syncthreads() in K loop, 275+ GB/s on GDDR7!).
+template <bool HasSoftcap>
 __global__ void __launch_bounds__(128)
 nvfp4_grouped_gate_up_f16_tc_kernel(const uint8_t* const* __restrict__ unique_slots,
                                     const uint32_t* __restrict__ unique_off,
@@ -1489,7 +1504,9 @@ nvfp4_grouped_gate_up_f16_tc_kernel(const uint8_t* const* __restrict__ unique_sl
                                     uint64_t up_data_off,
                                     uint64_t up_scale_off,
                                     uint64_t meta_off,
-                                    const uint32_t* __restrict__ num_unique_dev = nullptr) {
+                                    const uint32_t* __restrict__ num_unique_dev = nullptr,
+                                    float gate_softcap = 0.0f,
+                                    float up_softcap = 0.0f) {
     const uint32_t u_idx = blockIdx.y;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t off = unique_off[u_idx];
@@ -1597,8 +1614,12 @@ nvfp4_grouped_gate_up_f16_tc_kernel(const uint8_t* const* __restrict__ unique_sl
         }
         __syncthreads();
         if (!is_up) {
-            auto sw_f16 = [](float gv, float uv) -> uint16_t {
-                return f32_to_f16_clamped((gv / (1.0f + expf(-gv))) * uv);
+            auto sw_f16 = [&](float gv, float uv) -> uint16_t {
+                if constexpr (HasSoftcap) {
+                    return f32_to_f16_clamped(gated_swiglu_act(gv, uv, gate_softcap, up_softcap));
+                } else {
+                    return f32_to_f16_clamped((gv / (1.0f + expf(-gv))) * uv);
+                }
             };
             if (r0_ok) {
                 if (col0 < tc) inter_f16[static_cast<size_t>(off + t0 + col0) * inter_size + r0] = sw_f16(d[0] * sc2, s_up_out[lr0][col0]);
@@ -1739,6 +1760,7 @@ nvfp4_grouped_down_accum_f16_tc_kernel(const uint8_t* const* __restrict__ unique
 
 // Prefill N=32 Zero-barrier Direct-FP16 Grouped NVFP4 Gate + Up + SwiGLU kernel:
 // Reuses every NVFP4 weight load + FP4->FP16 unpack across 4 x 8 = 32 tokens (4x less GDDR7 traffic & unpack!)
+template <bool HasSoftcap>
 __global__ void __launch_bounds__(128)
 nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ unique_slots,
                                         const uint32_t* __restrict__ unique_off,
@@ -1752,7 +1774,9 @@ nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ uniqu
                                         uint64_t gate_scale_off,
                                         uint64_t up_data_off,
                                         uint64_t up_scale_off,
-                                        uint64_t meta_off) {
+                                        uint64_t meta_off,
+                                        float gate_softcap = 0.0f,
+                                        float up_softcap = 0.0f) {
     const uint32_t u_idx = blockIdx.y;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
@@ -1869,8 +1893,12 @@ nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ uniqu
         }
         __syncthreads();
         if (!is_up) {
-            auto sw_f16 = [](float gv, float uv) -> uint16_t {
-                return f32_to_f16_clamped((gv / (1.0f + expf(-gv))) * uv);
+            auto sw_f16 = [&](float gv, float uv) -> uint16_t {
+                if constexpr (HasSoftcap) {
+                    return f32_to_f16_clamped(gated_swiglu_act(gv, uv, gate_softcap, up_softcap));
+                } else {
+                    return f32_to_f16_clamped((gv / (1.0f + expf(-gv))) * uv);
+                }
             };
 #pragma unroll
             for (uint32_t s = 0u; s < 4u; ++s) {
@@ -2021,6 +2049,7 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
 }
 
 // Blackwell FP16 Tensor Core grouped NVFP4 Gate + Up + SwiGLU kernel!
+template <bool HasSoftcap>
 __global__ void __launch_bounds__(128)
 nvfp4_grouped_gate_up_tc_kernel(const uint8_t* const* __restrict__ unique_slots,
                                 const uint32_t* __restrict__ unique_off,
@@ -2034,7 +2063,9 @@ nvfp4_grouped_gate_up_tc_kernel(const uint8_t* const* __restrict__ unique_slots,
                                 uint64_t gate_scale_off,
                                 uint64_t up_data_off,
                                 uint64_t up_scale_off,
-                                uint64_t meta_off) {
+                                uint64_t meta_off,
+                                float gate_softcap = 0.0f,
+                                float up_softcap = 0.0f) {
     const uint32_t u_idx = blockIdx.y;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
@@ -2151,8 +2182,12 @@ nvfp4_grouped_gate_up_tc_kernel(const uint8_t* const* __restrict__ unique_slots,
         }
         __syncthreads();
         if (!is_up) {
-            auto swiglu_val = [](float gv, float uv) -> float {
-                return (gv / (1.0f + expf(-gv))) * uv;
+            auto swiglu_val = [&](float gv, float uv) -> float {
+                if constexpr (HasSoftcap) {
+                    return gated_swiglu_act(gv, uv, gate_softcap, up_softcap);
+                } else {
+                    return (gv / (1.0f + expf(-gv))) * uv;
+                }
             };
             if (r0_ok) {
                 if (col0 < tc) inter[static_cast<size_t>(off + t0 + col0) * inter_size + r0] = swiglu_val(d[0] * sc2, s_up_out[lr0][col0]);
@@ -2301,6 +2336,7 @@ nvfp4_grouped_down_accum_tc_kernel(const uint8_t* const* __restrict__ unique_slo
 // Grouped NVFP4 gate/up + SwiGLU kernel:
 // Grid: (ceil(inter_size / 8), num_unique), Block: (32, 8).
 // Reads gate+up NVFP4 weights ONCE per tile of up to 4 tokens routed to the same expert!
+template <bool HasSoftcap>
 __global__ void nvfp4_grouped_gate_up_kernel(const uint8_t* const* __restrict__ unique_slots,
                                              const uint32_t* __restrict__ unique_off,
                                              const uint32_t* __restrict__ unique_cnt,
@@ -2313,7 +2349,9 @@ __global__ void nvfp4_grouped_gate_up_kernel(const uint8_t* const* __restrict__ 
                                              uint64_t gate_scale_off,
                                              uint64_t up_data_off,
                                              uint64_t up_scale_off,
-                                             uint64_t meta_off) {
+                                             uint64_t meta_off,
+                                             float gate_softcap = 0.0f,
+                                             float up_softcap = 0.0f) {
     extern __shared__ float s_x[];  // 4 * hidden_size floats (32 KB for H=2048)
     const uint32_t u_idx = blockIdx.y;
     const uint32_t off = unique_off[u_idx];
@@ -2392,8 +2430,13 @@ __global__ void nvfp4_grouped_gate_up_kernel(const uint8_t* const* __restrict__ 
                 if (lane == 0) {
                     const float gv = gsum * g_sc2;
                     const float uv = usum * u_sc2;
-                    const float silu_g = gv / (1.0f + expf(-gv));
-                    inter[static_cast<size_t>(off + t0 + j) * inter_size + row] = silu_g * uv;
+                    if constexpr (HasSoftcap) {
+                        inter[static_cast<size_t>(off + t0 + j) * inter_size + row] =
+                            gated_swiglu_act(gv, uv, gate_softcap, up_softcap);
+                    } else {
+                        const float silu_g = gv / (1.0f + expf(-gv));
+                        inter[static_cast<size_t>(off + t0 + j) * inter_size + row] = silu_g * uv;
+                    }
                 }
             }
         }
@@ -2749,7 +2792,9 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
                         uint64_t down_scale_off,
                         uint64_t meta_off,
                         void* stream,
-                        std::string& err) {
+                        std::string& err,
+                        float gate_softcap,
+                        float up_softcap) {
     if (topk == 0) return true;
     if ((hidden_size & 15u) != 0 || (inter_size & 15u) != 0) {
         err = "nvfp4_experts_topk requires hidden/inter % 16 == 0";
@@ -2759,9 +2804,16 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
     const dim3 block(32u, 8u);
     const dim3 grid_gu((inter_size + 7u) / 8u, topk);
     const size_t smem_gu = static_cast<size_t>(hidden_size) * sizeof(float);
-    nvfp4_gate_up_swiglu_kernel<<<grid_gu, block, smem_gu, cs>>>(
-        slot_ptrs_dev, x_dev, inter_dev, hidden_size, inter_size,
-        gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+    if (gate_softcap > 0.0f || up_softcap > 0.0f) {
+        nvfp4_gate_up_swiglu_kernel<true><<<grid_gu, block, smem_gu, cs>>>(
+            slot_ptrs_dev, x_dev, inter_dev, hidden_size, inter_size,
+            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
+            gate_softcap, up_softcap);
+    } else {
+        nvfp4_gate_up_swiglu_kernel<false><<<grid_gu, block, smem_gu, cs>>>(
+            slot_ptrs_dev, x_dev, inter_dev, hidden_size, inter_size,
+            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+    }
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_gate_up_swiglu launch: ") + cudaGetErrorString(e);
@@ -2839,7 +2891,9 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  bool zero_out,
                                  uint16_t* x_f16_dev,
                                  bool x_f16_ready,
-                                 const uint32_t* num_unique_dev) {
+                                 const uint32_t* num_unique_dev,
+                                 float gate_softcap,
+                                 float up_softcap) {
     auto cs = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaSuccess;
     if (zero_out) {
@@ -2854,6 +2908,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
         err = "nvfp4_experts_batch_grouped requires hidden % 32 == 0 and inter % 16 == 0";
         return false;
     }
+    const bool has_softcap = (gate_softcap > 0.0f || up_softcap > 0.0f);
 
     if ((hidden_size & 63u) == 0 && (inter_size & 63u) == 0) {
         const dim3 grid_gu((inter_size + 31u) / 32u, num_unique);
@@ -2867,10 +2922,18 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
             auto* inter_f16 = reinterpret_cast<uint16_t*>(inter_dev);
             if (batch >= 64u) {
                 // Prefill N=32 path: 4x fewer GDDR7 weight reads & FP4 unpacks per expert!
-                nvfp4_grouped_gate_up_f16_tc_n32_kernel<<<grid_gu, 128u, 0, cs>>>(
-                    unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                    x_f16_dev, inter_f16, hidden_size, inter_size,
-                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+                if (has_softcap) {
+                    nvfp4_grouped_gate_up_f16_tc_n32_kernel<true><<<grid_gu, 128u, 0, cs>>>(
+                        unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+                        x_f16_dev, inter_f16, hidden_size, inter_size,
+                        gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
+                        gate_softcap, up_softcap);
+                } else {
+                    nvfp4_grouped_gate_up_f16_tc_n32_kernel<false><<<grid_gu, 128u, 0, cs>>>(
+                        unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+                        x_f16_dev, inter_f16, hidden_size, inter_size,
+                        gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+                }
                 e = cudaGetLastError();
                 if (e != cudaSuccess) {
                     err = std::string("nvfp4_grouped_gate_up_f16_tc_n32 launch: ") + cudaGetErrorString(e);
@@ -2887,10 +2950,18 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                 }
                 return true;
             }
-            nvfp4_grouped_gate_up_f16_tc_kernel<<<grid_gu, 128u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                x_f16_dev, inter_f16, hidden_size, inter_size,
-                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
+            if (has_softcap) {
+                nvfp4_grouped_gate_up_f16_tc_kernel<true><<<grid_gu, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+                    x_f16_dev, inter_f16, hidden_size, inter_size,
+                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
+                    gate_softcap, up_softcap);
+            } else {
+                nvfp4_grouped_gate_up_f16_tc_kernel<false><<<grid_gu, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+                    x_f16_dev, inter_f16, hidden_size, inter_size,
+                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
+            }
             e = cudaGetLastError();
             if (e != cudaSuccess) {
                 err = std::string("nvfp4_grouped_gate_up_f16_tc launch: ") + cudaGetErrorString(e);
@@ -2908,10 +2979,18 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
             return true;
         }
         // Fallback TC path (when no x_f16 scratch is provided)
-        nvfp4_grouped_gate_up_tc_kernel<<<grid_gu, 128u, 0, cs>>>(
-            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-            x_dev, inter_dev, hidden_size, inter_size,
-            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+        if (has_softcap) {
+            nvfp4_grouped_gate_up_tc_kernel<true><<<grid_gu, 128u, 0, cs>>>(
+                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+                x_dev, inter_dev, hidden_size, inter_size,
+                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
+                gate_softcap, up_softcap);
+        } else {
+            nvfp4_grouped_gate_up_tc_kernel<false><<<grid_gu, 128u, 0, cs>>>(
+                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+                x_dev, inter_dev, hidden_size, inter_size,
+                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+        }
         e = cudaGetLastError();
         if (e != cudaSuccess) {
             err = std::string("nvfp4_grouped_gate_up_tc launch: ") + cudaGetErrorString(e);
@@ -2932,10 +3011,18 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
     const dim3 block(32u, 8u);
     const dim3 grid_gu((inter_size + 7u) / 8u, num_unique);
     const size_t smem_gu = 4ull * hidden_size * sizeof(float);  // 32 KB for H=2048
-    nvfp4_grouped_gate_up_kernel<<<grid_gu, block, smem_gu, cs>>>(
-        unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-        x_dev, inter_dev, hidden_size, inter_size,
-        gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+    if (has_softcap) {
+        nvfp4_grouped_gate_up_kernel<true><<<grid_gu, block, smem_gu, cs>>>(
+            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+            x_dev, inter_dev, hidden_size, inter_size,
+            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
+            gate_softcap, up_softcap);
+    } else {
+        nvfp4_grouped_gate_up_kernel<false><<<grid_gu, block, smem_gu, cs>>>(
+            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+            x_dev, inter_dev, hidden_size, inter_size,
+            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+    }
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_gate_up launch: ") + cudaGetErrorString(e);

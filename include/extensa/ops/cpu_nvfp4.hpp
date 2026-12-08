@@ -73,7 +73,9 @@ public:
                      uint64_t up_scale_off,
                      uint64_t down_data_off,
                      uint64_t down_scale_off,
-                     uint64_t meta_off);
+                     uint64_t meta_off,
+                     float gate_softcap = 0.0f,
+                     float up_softcap = 0.0f);
 
     // Grouped batched execution for prefill: loads ONE expert's weights ONCE from DDR5 RAM
     // and accumulates weighted outputs for all `n_tok` tokens routed to that expert!
@@ -90,7 +92,9 @@ public:
                                    uint64_t up_scale_off,
                                    uint64_t down_data_off,
                                    uint64_t down_scale_off,
-                                   uint64_t meta_off);
+                                   uint64_t meta_off,
+                                   float gate_softcap = 0.0f,
+                                   float up_softcap = 0.0f);
 
     // Single-barrier grouped layer misses for prefill (B<=32) & DFlash2 verification (B<=8):
     // Quantizes x_batch[batch, hidden] ONCE, runs ALL unique missed experts in just 2 barriers total,
@@ -113,7 +117,9 @@ public:
                             uint64_t down_data_off,
                             uint64_t down_scale_off,
                             uint64_t meta_off,
-                            CpuStageProfile* prof = nullptr);
+                            CpuStageProfile* prof = nullptr,
+                            float gate_softcap = 0.0f,
+                            float up_softcap = 0.0f);
 
     uint32_t num_threads() const { return num_threads_; }
 
@@ -140,6 +146,8 @@ private:
         uint64_t down_data_off{0};
         uint64_t down_scale_off{0};
         uint64_t meta_off{0};
+        float gate_softcap{0.0f};
+        float up_softcap{0.0f};
         int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 5=grouped g+u, 6=grouped down
     };
 

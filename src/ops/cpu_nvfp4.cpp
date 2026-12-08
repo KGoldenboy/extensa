@@ -92,6 +92,13 @@ EXTENSA_FORCEINLINE __m256 fast_silu_x8_avx2(__m256 x) {
     return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), exp_neg_x));
 }
 
+inline float apply_gated_swiglu_scalar(float gv, float uv, float gate_softcap, float up_softcap) {
+    const float sig = 1.0f / (1.0f + std::exp(-gv));
+    const float g_eff = (gate_softcap > 0.0f) ? (std::tanh(gv / gate_softcap) * gate_softcap) : gv;
+    const float u_eff = (up_softcap > 0.0f) ? (std::tanh(uv / up_softcap) * up_softcap) : uv;
+    return (g_eff * sig) * u_eff;
+}
+
 // Inline single-group (16-element) q8_16 quantization: used both for x_batch and fused inline inside Stage 56!
 EXTENSA_FORCEINLINE void quantize_one_group_q8_16(const float* EXTENSA_RESTRICT xg,
                                                                     int8_t* EXTENSA_RESTRICT q_even,
@@ -592,11 +599,11 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     stop_.store(false, std::memory_order_relaxed);
     epoch_.store(0, std::memory_order_relaxed);
 
-    inter_f32_.assign(static_cast<size_t>(kMaxGroupedPairs) * 1024u, 0.0f);
-    inter_q8_even_.assign(static_cast<size_t>(kMaxGroupedPairs) * 64u * 8u, 0);
-    inter_q8_odd_.assign(static_cast<size_t>(kMaxGroupedPairs) * 64u * 8u, 0);
-    inter_bias12_.assign(static_cast<size_t>(kMaxGroupedPairs) * 64u, 0);
-    inter_scales_.assign(static_cast<size_t>(kMaxGroupedPairs) * 64u, 0.0f);
+    inter_f32_.assign(static_cast<size_t>(kMaxGroupedPairs) * 2048u, 0.0f);
+    inter_q8_even_.assign(static_cast<size_t>(kMaxGroupedPairs) * 128u * 8u, 0);
+    inter_q8_odd_.assign(static_cast<size_t>(kMaxGroupedPairs) * 128u * 8u, 0);
+    inter_bias12_.assign(static_cast<size_t>(kMaxGroupedPairs) * 128u, 0);
+    inter_scales_.assign(static_cast<size_t>(kMaxGroupedPairs) * 128u, 0.0f);
 
     // Pin calling thread (worker 0) to first fast P-core and spawn workers pinned to discovered P+E topology.
     if (worker_cpus_.size() >= num_threads_ && hw >= 8u) {
@@ -708,7 +715,10 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                                        x_q8_even_, x_q8_odd_, x_bias12_, x_scales_, num_groups, gv, uv);
                 gv *= meta->gate_weight_scale2;
                 uv *= meta->up_weight_scale2;
-                inter_f32_[k * job.inter_size + row] = (gv / (1.0f + std::exp(-gv))) * uv;
+                inter_f32_[k * job.inter_size + row] =
+                    (job.gate_softcap > 0.0f || job.up_softcap > 0.0f)
+                        ? apply_gated_swiglu_scalar(gv, uv, job.gate_softcap, job.up_softcap)
+                        : ((gv / (1.0f + std::exp(-gv))) * uv);
             }
         }
     } else if (job.stage == 2) {
@@ -770,7 +780,10 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                                            num_groups, gv, uv);
                     gv *= meta->gate_weight_scale2;
                     uv *= meta->up_weight_scale2;
-                    inter_f32_[b * job.inter_size + row] = (gv / (1.0f + std::exp(-gv))) * uv;
+                    inter_f32_[b * job.inter_size + row] =
+                        (job.gate_softcap > 0.0f || job.up_softcap > 0.0f)
+                            ? apply_gated_swiglu_scalar(gv, uv, job.gate_softcap, job.up_softcap)
+                            : ((gv / (1.0f + std::exp(-gv))) * uv);
                 }
             }
         }
@@ -867,12 +880,20 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                     g16[dr + 1u] = out4[2];
                     u16[dr + 1u] = out4[3];
                 }
-                const __m256 gv0 = _mm256_mul_ps(_mm256_load_ps(g16), v_gsc);
-                const __m256 uv0 = _mm256_mul_ps(_mm256_load_ps(u16), v_usc);
-                const __m256 gv1 = _mm256_mul_ps(_mm256_load_ps(g16 + 8u), v_gsc);
-                const __m256 uv1 = _mm256_mul_ps(_mm256_load_ps(u16 + 8u), v_usc);
-                _mm256_store_ps(sw16, _mm256_mul_ps(fast_silu_x8_avx2(gv0), uv0));
-                _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
+                if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
+                    const float gsc = meta->gate_weight_scale2;
+                    const float usc = meta->up_weight_scale2;
+                    for (uint32_t dr = 0; dr < 16u; ++dr) {
+                        sw16[dr] = apply_gated_swiglu_scalar(g16[dr] * gsc, u16[dr] * usc, job.gate_softcap, job.up_softcap);
+                    }
+                } else {
+                    const __m256 gv0 = _mm256_mul_ps(_mm256_load_ps(g16), v_gsc);
+                    const __m256 uv0 = _mm256_mul_ps(_mm256_load_ps(u16), v_usc);
+                    const __m256 gv1 = _mm256_mul_ps(_mm256_load_ps(g16 + 8u), v_gsc);
+                    const __m256 uv1 = _mm256_mul_ps(_mm256_load_ps(u16 + 8u), v_usc);
+                    _mm256_store_ps(sw16, _mm256_mul_ps(fast_silu_x8_avx2(gv0), uv0));
+                    _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
+                }
                 const size_t p_g = static_cast<size_t>(off) * inter_groups + g_idx;
                 quantize_one_group_q8_16(sw16,
                                          inter_q8_even_.data() + p_g * 8u,
@@ -903,12 +924,20 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                 }
                 alignas(32) float sw16[16];
                 for (uint32_t k = 0; k < cnt; ++k) {
-                    const __m256 gv0 = _mm256_mul_ps(_mm256_load_ps(g16[k]), v_gsc);
-                    const __m256 uv0 = _mm256_mul_ps(_mm256_load_ps(u16[k]), v_usc);
-                    const __m256 gv1 = _mm256_mul_ps(_mm256_load_ps(g16[k] + 8u), v_gsc);
-                    const __m256 uv1 = _mm256_mul_ps(_mm256_load_ps(u16[k] + 8u), v_usc);
-                    _mm256_store_ps(sw16, _mm256_mul_ps(fast_silu_x8_avx2(gv0), uv0));
-                    _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
+                    if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
+                        const float gsc = meta->gate_weight_scale2;
+                        const float usc = meta->up_weight_scale2;
+                        for (uint32_t dr = 0; dr < 16u; ++dr) {
+                            sw16[dr] = apply_gated_swiglu_scalar(g16[k][dr] * gsc, u16[k][dr] * usc, job.gate_softcap, job.up_softcap);
+                        }
+                    } else {
+                        const __m256 gv0 = _mm256_mul_ps(_mm256_load_ps(g16[k]), v_gsc);
+                        const __m256 uv0 = _mm256_mul_ps(_mm256_load_ps(u16[k]), v_usc);
+                        const __m256 gv1 = _mm256_mul_ps(_mm256_load_ps(g16[k] + 8u), v_gsc);
+                        const __m256 uv1 = _mm256_mul_ps(_mm256_load_ps(u16[k] + 8u), v_usc);
+                        _mm256_store_ps(sw16, _mm256_mul_ps(fast_silu_x8_avx2(gv0), uv0));
+                        _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
+                    }
                     const size_t p_g = static_cast<size_t>(off + k) * inter_groups + g_idx;
                     quantize_one_group_q8_16(sw16,
                                              inter_q8_even_.data() + p_g * 8u,
@@ -1042,7 +1071,9 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
                                       uint64_t down_data_off,
                                       uint64_t down_scale_off,
                                       uint64_t meta_off,
-                                      CpuStageProfile* prof) {
+                                      CpuStageProfile* prof,
+                                      float gate_softcap,
+                                      float up_softcap) {
     if (num_unique == 0 || batch == 0) return;
     if (num_threads_ == 0) init(14);
 
@@ -1068,6 +1099,8 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
     cur_job_.down_data_off = down_data_off;
     cur_job_.down_scale_off = down_scale_off;
     cur_job_.meta_off = meta_off;
+    cur_job_.gate_softcap = gate_softcap;
+    cur_job_.up_softcap = up_softcap;
 
     // 2. Single-barrier fused x_quant + Stage 5 (Gate+Up+SiLU+inline q8_16 quant) -> Stage 6 (Down+Accum)!
     dispatch_stage(56);
@@ -1092,7 +1125,9 @@ void CpuNvfp4Pool::run_single_expert_batched(const uint8_t* host_slot,
                                              uint64_t up_scale_off,
                                              uint64_t down_data_off,
                                              uint64_t down_scale_off,
-                                             uint64_t meta_off) {
+                                             uint64_t meta_off,
+                                             float gate_softcap,
+                                             float up_softcap) {
     if (n_tok == 0) return;
     if (num_threads_ == 0) init(10);
 
@@ -1118,6 +1153,8 @@ void CpuNvfp4Pool::run_single_expert_batched(const uint8_t* host_slot,
     cur_job_.down_data_off = down_data_off;
     cur_job_.down_scale_off = down_scale_off;
     cur_job_.meta_off = meta_off;
+    cur_job_.gate_softcap = gate_softcap;
+    cur_job_.up_softcap = up_softcap;
 
     dispatch_stage(3);
 
@@ -1146,7 +1183,9 @@ void CpuNvfp4Pool::run_experts(const uint8_t* const* host_slots,
                                uint64_t up_scale_off,
                                uint64_t down_data_off,
                                uint64_t down_scale_off,
-                               uint64_t meta_off) {
+                               uint64_t meta_off,
+                               float gate_softcap,
+                               float up_softcap) {
     if (num_experts == 0) {
         std::memset(out_f32, 0, static_cast<size_t>(hidden_size) * sizeof(float));
         return;
@@ -1168,6 +1207,8 @@ void CpuNvfp4Pool::run_experts(const uint8_t* const* host_slots,
     cur_job_.down_data_off = down_data_off;
     cur_job_.down_scale_off = down_scale_off;
     cur_job_.meta_off = meta_off;
+    cur_job_.gate_softcap = gate_softcap;
+    cur_job_.up_softcap = up_softcap;
 
     dispatch_stage(1);
 

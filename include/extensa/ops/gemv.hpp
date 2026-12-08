@@ -200,7 +200,9 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
                         uint64_t down_scale_off,
                         uint64_t meta_off,
                         void* stream,
-                        std::string& err);
+                        std::string& err,
+                        float gate_softcap = 0.0f,
+                        float up_softcap = 0.0f);
 
 // Fused Shared Expert for 1 <= batch <= 8: replaces 5 separate kernels (shared_gate, shared_up, swiglu,
 // shared_down, shared_expert_gate) with 1 x->FP16 pre-convert (reusable by MoE!) + 2 zero-barrier TC kernels!
@@ -246,6 +248,8 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  bool zero_out = true,
                                  uint16_t* x_f16_dev = nullptr,
                                  bool x_f16_ready = false,
-                                 const uint32_t* num_unique_dev = nullptr);
+                                 const uint32_t* num_unique_dev = nullptr,
+                                 float gate_softcap = 0.0f,
+                                 float up_softcap = 0.0f);
 
 }  // namespace extensa::ops

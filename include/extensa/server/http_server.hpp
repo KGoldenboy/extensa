@@ -1,8 +1,11 @@
 #pragma once
 
 #include "extensa/core/json.hpp"
-#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/server/engine_iface.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/vision.hpp"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -39,13 +42,13 @@ struct ServerConfig {
 
 struct ServerHooks {
     // Returns active engine (reloading from disk if asleep), or nullptr with err on failure.
-    std::function<models::qwen4_moe::Qwen4Engine*(std::string& err)> ensure_awake;
+    std::function<ServeEngine*(std::string& err)> ensure_awake;
     // Releases GPU + RAM weights while keeping the HTTP socket open.
     std::function<void()> sleep_now;
     // Returns true if weights & engine are currently loaded in VRAM.
     std::function<bool()> is_awake;
     // Returns active engine pointer if currently awake, or nullptr if sleeping (never wakes).
-    std::function<models::qwen4_moe::Qwen4Engine*()> peek_engine;
+    std::function<ServeEngine*()> peek_engine;
 };
 
 struct HttpRequest {
@@ -99,17 +102,25 @@ bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);
 bool is_client_disconnected(socket_t fd);
 
 // Parse an OpenAI message `content` array (supporting `{"type":"text",...}` and `{"type":"image_url",...}`
-// with `data:image/...;base64,...` URIs) into ordered ChatMessage parts and decoded RGB images.
+// with `data:image/...;base64,...` URIs) into ordered ChatMessage parts and raw encoded image payloads.
+bool parse_openai_content_array_raw(const json::Value& content_arr,
+                                    tokenizer::ChatMessage& out_msg,
+                                    std::vector<RawImagePayload>& out_images,
+                                    std::string& err);
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+// Parse an OpenAI message `content` array into ordered ChatMessage parts and decoded RGB images.
 bool parse_openai_content_array(const json::Value& content_arr,
                                 tokenizer::ChatMessage& out_msg,
                                 std::vector<models::qwen4_moe::RgbImage>& out_images,
                                 std::string& err);
+#endif
 
 // Blocking OpenAI + Anthropic-compatible HTTP/1.1 + SSE server
 // (/health, /metrics, /v1/models, /v1/chat/completions, /v1/messages).
 // Returns 0 on clean shutdown (SIGINT/SIGTERM), non-zero on startup error.
 int run_openai_server(const ServerHooks& hooks,
-                      const tokenizer::Qwen4Tokenizer& tokenizer,
+                      const tokenizer::TiktokenTokenizer& tokenizer,
                       const ServerConfig& cfg,
                       std::string& err);
 

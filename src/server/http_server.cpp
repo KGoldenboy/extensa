@@ -8,9 +8,9 @@
 #include "extensa/server/tool_choice.hpp"
 
 #include "extensa/core/json.hpp"
-#include "extensa/models/qwen4_moe/shape.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -629,12 +629,12 @@ enum class StopReasonKind : uint8_t {
 struct GenerationParams {
     std::string req_id;
     std::vector<tokenizer::ChatMessage> messages;
-    std::vector<models::qwen4_moe::RgbImage> images;
+    std::vector<RawImagePayload> images;
     tokenizer::ChatOptions chat_opts;
     ToolParamSchemas tool_schemas;
     bool tools_enabled{false};
     uint32_t max_tokens{4096};
-    models::qwen4_moe::SamplingParams sampling;
+    SamplingParams sampling;
     std::vector<std::string> stop_sequences;
     std::unique_ptr<JsonGrammarRunner> grammar_runner;
     std::unique_ptr<ToolChoiceRunner> tool_choice_runner;
@@ -687,11 +687,10 @@ const char* stop_reason_log_label(StopReasonKind k) {
 // Shared prefill + speculative/token decode + cancellation + stop-filter + incremental tool-call core.
 void run_generation(socket_t fd,
                     GenerationParams& params,
-                    models::qwen4_moe::Qwen4Engine& engine,
-                    const tokenizer::Qwen4Tokenizer& tok,
+                    ServeEngine& engine,
+                    const tokenizer::TiktokenTokenizer& tok,
                     const GenerationCallbacks& cb,
                     GenerationResult& res) {
-    using namespace extensa::models::qwen4_moe;
     res = GenerationResult{};
 
     const auto prompt_ids = tok.encode_chat(params.messages, params.chat_opts);
@@ -723,8 +722,8 @@ void run_generation(socket_t fd,
     std::vector<int32_t> expanded_ids;
     bool pf_ok = false;
     if (!params.images.empty()) {
-        pf_ok = engine.prefill_multimodal_cached(prompt_ids, params.images, expanded_ids, res.cached_tokens, res.err,
-                                                 sys_prefix_hint, cancel_check, &res.prefill_cancelled);
+        pf_ok = engine.prefill_multimodal_raw(prompt_ids, params.images, expanded_ids, res.cached_tokens, res.err,
+                                              sys_prefix_hint, cancel_check, &res.prefill_cancelled);
         res.prompt_tokens = static_cast<uint32_t>(expanded_ids.empty() ? prompt_ids.size() : expanded_ids.size());
     } else {
         res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
@@ -763,9 +762,14 @@ void run_generation(socket_t fd,
         return;
     }
 
-    const int32_t think_start_id = tok.special_id("<think>");
-    const int32_t think_end_id = tok.special_id("</think>");
-    bool in_think = (params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+    const int32_t eos_id = tok.eos_token_id();
+    const int32_t eot_id = tok.eot_token_id();
+    const bool is_inkling = (tok.chat_format() == tokenizer::ChatFormat::Inkling2);
+    const int32_t think_start_id = is_inkling ? tok.special_id("<|content_thinking|>") : tok.special_id("<think>");
+    const int32_t think_end_id = is_inkling ? tok.special_id("<|end_message|>") : tok.special_id("</think>");
+    const int32_t ink_msg_model_id = is_inkling ? tok.special_id("<|message_model|>") : -1;
+    const int32_t ink_content_text_id = is_inkling ? tok.special_id("<|content_text|>") : -1;
+    bool in_think = (!is_inkling && params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
 
     // Keep <think>...</think> unconstrained; activate grammar / tool_choice on first token after </think>.
     if (params.grammar_runner) {
@@ -824,7 +828,32 @@ void run_generation(socket_t fd,
         if (params.tool_choice_runner) {
             (void) params.tool_choice_runner->accept_token(next_tok);
         }
-        if (!in_tool && think_end_id >= 0 && next_tok == think_end_id) {
+        if (is_inkling) {
+            if (next_tok == ink_msg_model_id) {
+                return true;
+            }
+            if (next_tok == ink_content_text_id) {
+                if (in_think && !utf8_pending.empty()) {
+                    if (!emit_delta_text(/*is_reasoning=*/true, utf8_pending)) return false;
+                    utf8_pending.clear();
+                }
+                in_think = false;
+                return true;
+            }
+            if (think_start_id >= 0 && next_tok == think_start_id) {
+                in_think = true;
+                return true;
+            }
+            if (think_end_id >= 0 && next_tok == think_end_id) {
+                if (!utf8_pending.empty()) {
+                    if (!emit_delta_text(in_think, utf8_pending)) return false;
+                    utf8_pending.clear();
+                }
+                in_think = false;
+                return true;
+            }
+        }
+        if (!in_tool && !is_inkling && think_end_id >= 0 && next_tok == think_end_id) {
             if (!utf8_pending.empty()) {
                 if (!emit_delta_text(/*is_reasoning=*/true, utf8_pending)) return false;
                 utf8_pending.clear();
@@ -832,7 +861,7 @@ void run_generation(socket_t fd,
             in_think = false;
             return true;
         }
-        if (!in_tool && think_start_id >= 0 && next_tok == think_start_id) {
+        if (!in_tool && !is_inkling && think_start_id >= 0 && next_tok == think_start_id) {
             in_think = true;
             return true;
         }
@@ -903,7 +932,7 @@ void run_generation(socket_t fd,
         if (!engine.sample_next(params.sampling, generated, cur_tok, res.err,
                                 params.grammar_runner.get(), params.tool_choice_runner.get())) {
             res.stop_reason = StopReasonKind::Error;
-        } else if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
+        } else if (cur_tok == eos_id || cur_tok == eot_id) {
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
@@ -922,7 +951,7 @@ void run_generation(socket_t fd,
                     }
                     bool stop_now = false;
                     for (int32_t t : step_toks) {
-                        if (t == Qwen4A3BShape::kEosTokenId || t == Qwen4A3BShape::kEotTokenId) {
+                        if (t == eos_id || t == eot_id) {
                             res.stop_reason = StopReasonKind::Eos;
                             stop_now = true;
                             break;
@@ -945,7 +974,7 @@ void run_generation(socket_t fd,
                         res.stop_reason = StopReasonKind::Error;
                         break;
                     }
-                    if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
+                    if (cur_tok == eos_id || cur_tok == eot_id) {
                         res.stop_reason = StopReasonKind::Eos;
                         break;
                     }
@@ -1029,10 +1058,9 @@ void run_generation(socket_t fd,
 
 void handle_chat_completions(socket_t fd,
                              const std::string& body,
-                             models::qwen4_moe::Qwen4Engine& engine,
-                             const tokenizer::Qwen4Tokenizer& tok,
+                             ServeEngine& engine,
+                             const tokenizer::TiktokenTokenizer& tok,
                              const ServerConfig& cfg) {
-    using namespace extensa::models::qwen4_moe;
     const auto parsed = json::parse(body);
     if (!parsed.ok || !parsed.value.is_object()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
@@ -1075,7 +1103,7 @@ void handle_chat_completions(socket_t fd,
                 cm.content = c->as_string();
             } else if (c->is_array()) {
                 std::string img_err;
-                if (!parse_openai_content_array(*c, cm, gen.images, img_err)) {
+                if (!parse_openai_content_array_raw(*c, cm, gen.images, img_err)) {
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                         "invalid_request_error", img_err);
                     return;
@@ -1114,6 +1142,23 @@ void handle_chat_completions(socket_t fd,
             }
         }
         gen.messages.push_back(std::move(cm));
+    }
+
+    if (!gen.images.empty()) {
+        if (!engine.supports_vision()) {
+            send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                                "invalid_request_error", "active model backend does not support image inputs");
+            return;
+        }
+        for (const auto& img : gen.images) {
+            std::string img_err;
+            if (!engine.validate_image(img, img_err)) {
+                send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                                    "invalid_request_error",
+                                    "failed to decode image_url (" + img.media_type + "): " + img_err);
+                return;
+            }
+        }
     }
 
     const bool stream = root.get("stream") ? root.get("stream")->as_bool(false) : false;
@@ -1290,7 +1335,7 @@ void handle_chat_completions(socket_t fd,
             if (!forcing_tool) {
                 gen.grammar_runner = std::make_unique<JsonGrammarRunner>(
                     JsonSchemaGrammar::make_json_object(), &tok,
-                    Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId);
+                    tok.eos_token_id(), tok.eot_token_id());
             }
         } else if (rf_type == "json_schema") {
             const json::Value* schema_val = nullptr;
@@ -1315,7 +1360,7 @@ void handle_chat_completions(socket_t fd,
             if (!forcing_tool) {
                 gen.grammar_runner = std::make_unique<JsonGrammarRunner>(
                     std::move(gram), &tok,
-                    Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId);
+                    tok.eos_token_id(), tok.eot_token_id());
             }
         } else if (rf_type != "text") {
             send_error_response(
@@ -1465,8 +1510,8 @@ void handle_chat_completions(socket_t fd,
 
 void handle_anthropic_messages(socket_t fd,
                                const std::string& body,
-                               models::qwen4_moe::Qwen4Engine& engine,
-                               const tokenizer::Qwen4Tokenizer& tok,
+                               ServeEngine& engine,
+                               const tokenizer::TiktokenTokenizer& tok,
                                const ServerConfig& cfg) {
     AnthropicDefaults defaults;
     defaults.model_id = cfg.model_id;
@@ -1492,15 +1537,24 @@ void handle_anthropic_messages(socket_t fd,
     gen.req_id = msg_id;
     gen.messages = std::move(areq.messages);
     gen.images.reserve(areq.images.size());
-    for (const auto& ib : areq.images) {
-        models::qwen4_moe::RgbImage decoded;
-        std::string img_err;
-        if (!models::qwen4_moe::decode_image_bytes(ib.bytes.data(), ib.bytes.size(), decoded, img_err)) {
+    for (auto& ib : areq.images) {
+        gen.images.push_back(RawImagePayload{std::move(ib.media_type), std::move(ib.bytes)});
+    }
+    if (!gen.images.empty()) {
+        if (!engine.supports_vision()) {
             send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
-                                "invalid_request_error", "failed to decode image (" + ib.media_type + "): " + img_err);
+                                "invalid_request_error", "active model backend does not support image inputs");
             return;
         }
-        gen.images.push_back(std::move(decoded));
+        for (const auto& img : gen.images) {
+            std::string img_err;
+            if (!engine.validate_image(img, img_err)) {
+                send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                                    "invalid_request_error",
+                                    "failed to decode image (" + img.media_type + "): " + img_err);
+                return;
+            }
+        }
     }
     gen.chat_opts = std::move(areq.chat_opts);
     gen.tool_schemas = std::move(areq.tool_schemas);
@@ -1645,8 +1699,8 @@ void handle_anthropic_messages(socket_t fd,
 }
 
 std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg) {
-    const models::qwen4_moe::Qwen4Engine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
-    const bool awake = (eng != nullptr);
+    const ServeEngine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
+    const bool awake = (eng != nullptr && eng->valid());
     char buf[2048];
     if (!awake) {
         std::snprintf(buf, sizeof(buf),
@@ -1655,8 +1709,8 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
                       static_cast<unsigned long long>(g_req_seq.load(std::memory_order_relaxed)));
         return std::string(buf);
     }
-    const auto& st = eng->stats();
-    const auto rc = eng->radix_cache_stats();
+    const auto st = eng->stats();
+    const auto rc = st.radix;
     const uint64_t exp_tot = st.expert_cache_hits + st.expert_cache_misses;
     const double exp_hr = exp_tot > 0 ? (100.0 * static_cast<double>(st.expert_cache_hits) / exp_tot) : 0.0;
     const uint64_t dec_tot = st.decode_expert_hits + st.decode_expert_misses;
@@ -1765,12 +1819,80 @@ private:
     bool closed_{false};
 };
 
+bool parse_data_uri_base64_raw(std::string_view uri,
+                               std::string& out_mime,
+                               std::vector<uint8_t>& out_bytes,
+                               std::string& err) {
+    if (uri.size() < 5 || uri.substr(0, 5) != "data:") {
+        err = "image_url must be a base64 data URI (data:image/...;base64,...)";
+        return false;
+    }
+    const size_t comma = uri.find(',');
+    if (comma == std::string_view::npos) {
+        err = "malformed data URI: missing ',' separator";
+        return false;
+    }
+    const std::string_view meta = uri.substr(5, comma - 5);
+    const size_t b64_pos = meta.find(";base64");
+    if (b64_pos == std::string_view::npos) {
+        err = "data URI must specify ;base64 encoding";
+        return false;
+    }
+    out_mime.assign(meta.substr(0, b64_pos));
+    const std::string_view b64 = uri.substr(comma + 1);
+
+    static const auto kTab = []() {
+        std::array<int8_t, 256> t;
+        t.fill(-1);
+        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'A');
+        for (int c = 'a'; c <= 'z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'a' + 26);
+        for (int c = '0'; c <= '9'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - '0' + 52);
+        t[static_cast<size_t>('+')] = 62;
+        t[static_cast<size_t>('/')] = 63;
+        t[static_cast<size_t>('-')] = 62;
+        t[static_cast<size_t>('_')] = 63;
+        return t;
+    }();
+    out_bytes.clear();
+    out_bytes.reserve((b64.size() * 3u) / 4u);
+    uint32_t acc = 0;
+    int bits = 0;
+    bool saw_pad = false;
+    for (unsigned char ch : b64) {
+        if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') continue;
+        if (ch == '=') {
+            saw_pad = true;
+            continue;
+        }
+        if (saw_pad) {
+            err = "data URI contains non-padding characters after '='";
+            return false;
+        }
+        const int8_t val = kTab[ch];
+        if (val < 0) {
+            err = "data URI contains invalid base64 character";
+            return false;
+        }
+        acc = (acc << 6) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out_bytes.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    if (out_bytes.empty()) {
+        err = "data URI decoded to 0 bytes";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
-bool parse_openai_content_array(const json::Value& content_arr,
-                                tokenizer::ChatMessage& out_msg,
-                                std::vector<models::qwen4_moe::RgbImage>& out_images,
-                                std::string& err) {
+bool parse_openai_content_array_raw(const json::Value& content_arr,
+                                    tokenizer::ChatMessage& out_msg,
+                                    std::vector<RawImagePayload>& out_images,
+                                    std::string& err) {
     if (!content_arr.is_array()) {
         err = "message content must be an array";
         return false;
@@ -1797,17 +1919,11 @@ bool parse_openai_content_array(const json::Value& content_arr,
                 err = "image_url part requires image_url.url";
                 return false;
             }
-            std::string mime;
-            std::vector<uint8_t> raw_bytes;
-            if (!models::qwen4_moe::parse_data_uri_base64(url, mime, raw_bytes, err)) {
+            RawImagePayload payload;
+            if (!parse_data_uri_base64_raw(url, payload.media_type, payload.bytes, err)) {
                 return false;
             }
-            models::qwen4_moe::RgbImage img;
-            if (!models::qwen4_moe::decode_image_bytes(raw_bytes.data(), raw_bytes.size(), img, err)) {
-                err = "failed to decode image_url (" + mime + "): " + err;
-                return false;
-            }
-            out_images.push_back(std::move(img));
+            out_images.push_back(std::move(payload));
             parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
             has_image = true;
         } else if (const auto* txt = part.get("text"); txt && txt->is_string()) {
@@ -1821,8 +1937,30 @@ bool parse_openai_content_array(const json::Value& content_arr,
     return true;
 }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+bool parse_openai_content_array(const json::Value& content_arr,
+                                tokenizer::ChatMessage& out_msg,
+                                std::vector<models::qwen4_moe::RgbImage>& out_images,
+                                std::string& err) {
+    std::vector<RawImagePayload> raw_images;
+    if (!parse_openai_content_array_raw(content_arr, out_msg, raw_images, err)) {
+        return false;
+    }
+    out_images.reserve(out_images.size() + raw_images.size());
+    for (const auto& payload : raw_images) {
+        models::qwen4_moe::RgbImage img;
+        if (!models::qwen4_moe::decode_image_bytes(payload.bytes.data(), payload.bytes.size(), img, err)) {
+            err = "failed to decode image_url (" + payload.media_type + "): " + err;
+            return false;
+        }
+        out_images.push_back(std::move(img));
+    }
+    return true;
+}
+#endif
+
 int run_openai_server(const ServerHooks& hooks,
-                      const tokenizer::Qwen4Tokenizer& tokenizer,
+                      const tokenizer::TiktokenTokenizer& tokenizer,
                       const ServerConfig& cfg,
                       std::string& err) {
     if (!compat::ensure_sockets_initialized()) {
@@ -2004,7 +2142,7 @@ int run_openai_server(const ServerHooks& hooks,
                 if (!is_client_disconnected(cfd)) {
                     last_activity = Clock::now();
                     std::string wake_err;
-                    models::qwen4_moe::Qwen4Engine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
+                    ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
                     sleeping_flag.store(hooks.is_awake ? !hooks.is_awake() : false, std::memory_order_release);
                     if (!eng) {
                         send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",

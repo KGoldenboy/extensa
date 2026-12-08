@@ -44,6 +44,17 @@ MODEL_SOURCES = {
         ],
         "define": "EXTENSA_MODEL_QWEN4_MOE=1",
     },
+    "inkling2_mini": {
+        "cxx": [
+            "src/models/inkling2_mini/config.cpp",
+            "src/models/inkling2_mini/weights.cpp",
+            "src/models/inkling2_mini/engine.cpp",
+        ],
+        "cu": [
+            "src/models/inkling2_mini/ops.cu",
+        ],
+        "define": "EXTENSA_MODEL_INKLING2_MINI=1",
+    },
 }
 
 

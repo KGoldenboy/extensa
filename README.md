@@ -163,8 +163,10 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 | Flag | Default | Description |
 |---|---|---|
 | `--dflash <dir>` | none | Path to `RadixArk/Qwen4-35B-A3B-Dflash2` drafter checkpoint |
+| `--lora <dir>` / `--lora-scale <F>` | none / `1.0` | Merge a Hugging Face PEFT LoRA adapter (`adapter_config.json` + `adapter_model.safetensors`, e.g. `Qwen4-35B-A3B-omp-v3-lora`) on-load into dense BF16 weights before quantization (`0 B` extra VRAM, `0%` decode overhead; `qwen4_moe`) |
 | `--spec-window <N>` | `8` | Maximum DFlash2 speculative verification window (SAM `match_len >= 8` widens up to `V=16`) |
-| `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged INT8 KV + host spill up to `128K+`) |
+| `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged INT8/INT4 KV + host spill up to `128K+`) |
+| `--kv-mode int8\|int4` | `int8` | QSA KV cache format (`int8` = 7 expert slots/1K page; `int4` = sign-magnitude Group-32 INT4 KV at 4 slots/1K page with FP8-TC compressed QSA indexer; `qwen4_moe`) |
 | `--vram-headroom <MiB>` | `64` | Free VRAM headroom reserved for desktop/compositor before sizing the expert cache |
 | `--ple-cache-mb <N>` | `8` | Direct-mapped in-RAM PLE row cache size in MiB (`1–256`, rounded down to a power of 2) |
 | `--effort <level>` | `low` | Qwen4 reasoning effort: `off` \| `low` \| `high` \| `xhigh` |

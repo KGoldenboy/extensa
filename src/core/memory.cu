@@ -1,11 +1,10 @@
 #include "extensa/core/memory.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/win_compat.hpp"
 
 #include <cstdlib>
 #include <cuda_runtime.h>
-#include <sys/mman.h>
-#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -89,15 +88,7 @@ void* VramArena::alloc(uint64_t bytes, uint64_t alignment) {
 
 HostMemInfo query_host_mem_info() {
     HostMemInfo info{};
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    uint64_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit) {
-        if (key == "MemTotal:") info.total_bytes = kb * 1024ull;
-        else if (key == "MemAvailable:") info.available_bytes = kb * 1024ull;
-        else if (key == "SwapFree:") info.swap_free_bytes = kb * 1024ull;
-    }
+    compat::query_host_mem_bytes(info.total_bytes, info.available_bytes, info.swap_free_bytes);
     return info;
 }
 
@@ -120,9 +111,9 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
                                       std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
         if (!disable_thp_pin && capacity_bytes >= (4ull << 20)) {
             const uint64_t aligned_cap = align_up(capacity_bytes, 2ull << 20);
-            void* p = nullptr;
-            if (::posix_memalign(&p, 2ull << 20, aligned_cap) == 0 && p != nullptr) {
-                (void) ::madvise(p, aligned_cap, MADV_HUGEPAGE);
+            void* p = compat::aligned_alloc_bytes(2ull << 20, aligned_cap);
+            if (p != nullptr) {
+                compat::advise_hugepage(p, aligned_cap);
                 // Fault 1 byte per 2 MiB stride in parallel BEFORE cudaHostRegister so Linux allocates true 2 MiB hugepages fast!
                 const uint64_t n_pages = aligned_cap >> 21;
                 const uint32_t nt = (n_pages >= 64u) ? 8u : 1u;
@@ -156,7 +147,7 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
                     return true;
                 }
                 (void) cudaGetLastError();
-                std::free(p);
+                compat::aligned_free_bytes(p);
             }
         }
 
@@ -179,14 +170,15 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
     }
 
     // Laptop-safe fallback: 2 MiB-aligned THP host RAM (huge pages cut CPU TLB misses on 17.6 GiB expert arena!).
-    void* p = nullptr;
-    if (::posix_memalign(&p, 2ull << 20, capacity_bytes) != 0 || p == nullptr) {
-        if (::posix_memalign(&p, 4096, capacity_bytes) != 0 || p == nullptr) {
-            err = "posix_memalign failed for host expert arena (" + std::to_string(capacity_bytes >> 20) + " MiB)";
+    void* p = compat::aligned_alloc_bytes(2ull << 20, capacity_bytes);
+    if (p == nullptr) {
+        p = compat::aligned_alloc_bytes(4096, capacity_bytes);
+        if (p == nullptr) {
+            err = "aligned_alloc_bytes failed for host expert arena (" + std::to_string(capacity_bytes >> 20) + " MiB)";
             return false;
         }
     } else {
-        (void) ::madvise(p, capacity_bytes, MADV_HUGEPAGE);
+        compat::advise_hugepage(p, capacity_bytes);
     }
     host_base_ = static_cast<uint8_t*>(p);
     dev_base_ = nullptr;
@@ -200,11 +192,11 @@ void PinnedArena::release() {
     if (host_base_ != nullptr) {
         if (registered_) {
             (void) cudaHostUnregister(host_base_);
-            std::free(host_base_);
+            compat::aligned_free_bytes(host_base_);
         } else if (pinned_) {
             cudaFreeHost(host_base_);
         } else {
-            std::free(host_base_);
+            compat::aligned_free_bytes(host_base_);
         }
         host_base_ = nullptr;
     }

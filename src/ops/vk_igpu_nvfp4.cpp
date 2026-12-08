@@ -1,7 +1,7 @@
 #include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/core/win_compat.hpp"
 #include "vk_igpu_nvfp4_spv.hpp"
 
-#include <dlfcn.h>
 #include <immintrin.h>
 
 #include <algorithm>
@@ -385,41 +385,42 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         return false;
     }
 
-    void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    void* lib = extensa::compat::dl_open(extensa::compat::kVulkanLibName);
     if (!lib) {
-        info = "libvulkan.so.1 not available";
+        info = std::string(extensa::compat::kVulkanLibName) + " not available";
         return false;
     }
 
     auto vkCreateInstance = reinterpret_cast<VkResult (*)(const VkInstanceCreateInfo*, const void*, VkInstance*)>(
-        dlsym(lib, "vkCreateInstance"));
-    auto vkDestroyInstance = reinterpret_cast<void (*)(VkInstance, const void*)>(dlsym(lib, "vkDestroyInstance"));
-    auto vkEnumeratePhysicalDevices =
-        reinterpret_cast<VkResult (*)(VkInstance, uint32_t*, VkPhysicalDevice*)>(dlsym(lib, "vkEnumeratePhysicalDevices"));
-    auto vkGetPhysicalDeviceProperties =
-        reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(dlsym(lib, "vkGetPhysicalDeviceProperties"));
-    auto vkGetPhysicalDeviceProperties2 =
-        reinterpret_cast<void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*)>(dlsym(lib, "vkGetPhysicalDeviceProperties2"));
+        extensa::compat::dl_sym(lib, "vkCreateInstance"));
+    auto vkDestroyInstance =
+        reinterpret_cast<void (*)(VkInstance, const void*)>(extensa::compat::dl_sym(lib, "vkDestroyInstance"));
+    auto vkEnumeratePhysicalDevices = reinterpret_cast<VkResult (*)(VkInstance, uint32_t*, VkPhysicalDevice*)>(
+        extensa::compat::dl_sym(lib, "vkEnumeratePhysicalDevices"));
+    auto vkGetPhysicalDeviceProperties = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
+        extensa::compat::dl_sym(lib, "vkGetPhysicalDeviceProperties"));
+    auto vkGetPhysicalDeviceProperties2 = reinterpret_cast<void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*)>(
+        extensa::compat::dl_sym(lib, "vkGetPhysicalDeviceProperties2"));
     auto vkGetPhysicalDeviceMemoryProperties =
         reinterpret_cast<void (*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*)>(
-            dlsym(lib, "vkGetPhysicalDeviceMemoryProperties"));
+            extensa::compat::dl_sym(lib, "vkGetPhysicalDeviceMemoryProperties"));
     auto vkGetPhysicalDeviceQueueFamilyProperties =
         reinterpret_cast<void (*)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*)>(
-            dlsym(lib, "vkGetPhysicalDeviceQueueFamilyProperties"));
+            extensa::compat::dl_sym(lib, "vkGetPhysicalDeviceQueueFamilyProperties"));
     auto vkEnumerateDeviceExtensionProperties =
         reinterpret_cast<VkResult (*)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*)>(
-            dlsym(lib, "vkEnumerateDeviceExtensionProperties"));
+            extensa::compat::dl_sym(lib, "vkEnumerateDeviceExtensionProperties"));
     auto vkCreateDevice =
         reinterpret_cast<VkResult (*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*)>(
-            dlsym(lib, "vkCreateDevice"));
+            extensa::compat::dl_sym(lib, "vkCreateDevice"));
     auto vkGetDeviceProcAddr =
-        reinterpret_cast<void* (*)(VkDevice, const char*)>(dlsym(lib, "vkGetDeviceProcAddr"));
+        reinterpret_cast<void* (*)(VkDevice, const char*)>(extensa::compat::dl_sym(lib, "vkGetDeviceProcAddr"));
 
     if (!vkCreateInstance || !vkDestroyInstance || !vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceProperties ||
         !vkGetPhysicalDeviceProperties2 || !vkGetPhysicalDeviceMemoryProperties ||
         !vkGetPhysicalDeviceQueueFamilyProperties || !vkEnumerateDeviceExtensionProperties ||
         !vkCreateDevice || !vkGetDeviceProcAddr) {
-        dlclose(lib);
+        extensa::compat::dl_close(lib);
         info = "Vulkan 1.2+ symbols missing";
         return false;
     }
@@ -428,7 +429,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     VkInstanceCreateInfo ici{1, nullptr, 0, &app, 0, nullptr, 0, nullptr};
     VkInstance inst = nullptr;
     if (vkCreateInstance(&ici, nullptr, &inst) != 0 || !inst) {
-        dlclose(lib);
+        extensa::compat::dl_close(lib);
         info = "vkCreateInstance failed";
         return false;
     }
@@ -493,7 +494,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
 
     if (!igpu) {
         vkDestroyInstance(inst, nullptr);
-        dlclose(lib);
+        extensa::compat::dl_close(lib);
         info = "no integrated Vulkan GPU with VK_EXT_external_memory_host";
         return false;
     }
@@ -501,13 +502,13 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(host_arena_base);
     if ((base_addr % min_host_align) != 0 || (host_arena_bytes % min_host_align) != 0) {
         vkDestroyInstance(inst, nullptr);
-        dlclose(lib);
+        extensa::compat::dl_close(lib);
         info = "host arena alignment mismatch for iGPU import";
         return false;
     }
     if (max_alloc_bytes > 0 && host_arena_bytes > max_alloc_bytes) {
         vkDestroyInstance(inst, nullptr);
-        dlclose(lib);
+        extensa::compat::dl_close(lib);
         info = "host arena exceeds iGPU maxMemoryAllocationSize";
         return false;
     }
@@ -528,7 +529,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     VkDevice dev = nullptr;
     if (vkCreateDevice(igpu, &dci, nullptr, &dev) != 0 || !dev) {
         vkDestroyInstance(inst, nullptr);
-        dlclose(lib);
+        extensa::compat::dl_close(lib);
         info = "vkCreateDevice failed on " + dev_name;
         return false;
     }
@@ -846,7 +847,7 @@ void VkIgpuNvfp4::release() {
         if (impl_->vkDestroyDevice) impl_->vkDestroyDevice(impl_->dev, nullptr);
     }
     if (impl_->inst && impl_->vkDestroyInstance) impl_->vkDestroyInstance(impl_->inst, nullptr);
-    if (impl_->lib) dlclose(impl_->lib);
+    if (impl_->lib) extensa::compat::dl_close(impl_->lib);
     delete impl_;
     impl_ = nullptr;
 }

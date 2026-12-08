@@ -1,3 +1,5 @@
+#define EXTENSA_WIN_COMPAT_NET
+#include "extensa/core/win_compat.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/anthropic_protocol.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -8,29 +10,29 @@
 #include "extensa/core/json.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+static_assert(sizeof(extensa::server::socket_t) == sizeof(SOCKET), "socket_t must match Winsock2 SOCKET");
+#endif
 
 namespace extensa::server {
 namespace {
@@ -38,7 +40,7 @@ namespace {
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_req_seq{0};
 
-void handle_signal(int) {
+void on_stop_signal() {
     g_stop.store(true, std::memory_order_relaxed);
 }
 
@@ -98,12 +100,12 @@ bool constant_time_eq(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
-bool send_all(int fd, const void* data, size_t len) {
+bool send_all(socket_t fd, const void* data, size_t len) {
     const auto* p = static_cast<const uint8_t*>(data);
     while (len > 0) {
-        const ssize_t n = ::send(fd, p, len, MSG_NOSIGNAL);
+        const compat::ssize_t n = compat::socket_send(fd, p, len);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (compat::socket_err_is_eintr(compat::socket_last_error())) continue;
             return false;
         }
         if (n == 0) return false;
@@ -113,11 +115,11 @@ bool send_all(int fd, const void* data, size_t len) {
     return true;
 }
 
-bool send_str(int fd, std::string_view s) {
+bool send_str(socket_t fd, std::string_view s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_json_response(int fd, int status, const char* status_text, const std::string& body) {
+void send_json_response(socket_t fd, int status, const char* status_text, const std::string& body) {
     std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
                       "\r\nContent-Type: application/json\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
@@ -130,7 +132,7 @@ void send_json_response(int fd, int status, const char* status_text, const std::
     send_str(fd, body);
 }
 
-void send_error_response(int fd,
+void send_error_response(socket_t fd,
                          bool anthropic_format,
                          int status,
                          const char* status_text,
@@ -146,7 +148,7 @@ void send_error_response(int fd,
     }
 }
 
-bool send_chunked_frame(int fd, std::string_view payload) {
+bool send_chunked_frame(socket_t fd, std::string_view payload) {
     if (payload.empty()) return true;
     char hex_len[32];
     std::snprintf(hex_len, sizeof(hex_len), "%zx\r\n", payload.size());
@@ -155,16 +157,16 @@ bool send_chunked_frame(int fd, std::string_view payload) {
     return send_str(fd, "\r\n");
 }
 
-bool send_chunked_eof(int fd) {
+bool send_chunked_eof(socket_t fd) {
     return send_str(fd, "0\r\n\r\n");
 }
 
-bool send_sse_chunk(int fd, const std::string& json_payload) {
+bool send_sse_chunk(socket_t fd, const std::string& json_payload) {
     std::string line = "data: " + json_payload + "\n\n";
     return send_chunked_frame(fd, line);
 }
 
-bool send_sse_done(int fd) {
+bool send_sse_done(socket_t fd) {
     if (!send_chunked_frame(fd, "data: [DONE]\n\n")) return false;
     return send_chunked_eof(fd);
 }
@@ -322,7 +324,7 @@ struct ChunkedDecoder {
     }
 };
 
-ssize_t recv_with_timeout(int fd, char* buf, size_t cap, int idle_timeout_ms) {
+compat::ssize_t recv_with_timeout(socket_t fd, char* buf, size_t cap, int idle_timeout_ms) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     while (!g_stop.load(std::memory_order_acquire)) {
@@ -337,19 +339,17 @@ ssize_t recv_with_timeout(int fd, char* buf, size_t cap, int idle_timeout_ms) {
             const int rem = static_cast<int>(idle_timeout_ms - elapsed_ms);
             wait_ms = std::min(wait_ms, std::max(1, rem));
         }
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        const int prc = ::poll(&pfd, 1, wait_ms);
+        const int prc = compat::socket_poll_read(fd, wait_ms);
         if (prc == 0) continue;
         if (prc < 0) {
-            if (errno == EINTR) continue;
+            if (compat::socket_err_is_eintr(compat::socket_last_error())) continue;
             return -1;
         }
-        const ssize_t n = ::recv(fd, buf, cap, 0);
+        const compat::ssize_t n = compat::socket_recv(fd, buf, cap, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            const int serr = compat::socket_last_error();
+            if (compat::socket_err_is_eintr(serr)) continue;
+            if (compat::socket_err_is_wouldblock(serr)) continue;
             return -1;
         }
         return n;
@@ -510,7 +510,7 @@ HttpReadStatus decode_chunked_body(std::string_view raw,
     return st;
 }
 
-HttpReadStatus read_http_request(int fd,
+HttpReadStatus read_http_request(socket_t fd,
                                  HttpRequest& req,
                                  int idle_timeout_ms,
                                  size_t max_body_bytes,
@@ -522,7 +522,7 @@ HttpReadStatus read_http_request(int fd,
     size_t hdr_end = std::string::npos;
 
     while (hdr_end == std::string::npos) {
-        const ssize_t n = recv_with_timeout(fd, tmp, sizeof(tmp), idle_timeout_ms);
+        const compat::ssize_t n = recv_with_timeout(fd, tmp, sizeof(tmp), idle_timeout_ms);
         if (n <= 0) {
             if (err) *err = "connection closed or timed out reading headers";
             return HttpReadStatus::IoError;
@@ -567,7 +567,7 @@ HttpReadStatus read_http_request(int fd,
             const HttpReadStatus st = dec.feed(buf, consumed, req.body, err);
             if (consumed > 0) buf.erase(0, consumed);
             if (st != HttpReadStatus::Incomplete) return st;
-            const ssize_t n = recv_with_timeout(fd, tmp, sizeof(tmp), idle_timeout_ms);
+            const compat::ssize_t n = recv_with_timeout(fd, tmp, sizeof(tmp), idle_timeout_ms);
             if (n <= 0) {
                 if (err) *err = "connection closed or timed out reading chunked body";
                 return HttpReadStatus::IoError;
@@ -581,7 +581,7 @@ HttpReadStatus read_http_request(int fd,
         req.body.reserve(req.content_length);
         while (req.body.size() < req.content_length) {
             const size_t need = req.content_length - req.body.size();
-            const ssize_t n = recv_with_timeout(fd, tmp, std::min(sizeof(tmp), need), idle_timeout_ms);
+            const compat::ssize_t n = recv_with_timeout(fd, tmp, std::min(sizeof(tmp), need), idle_timeout_ms);
             if (n <= 0) {
                 if (err) *err = "connection closed or timed out reading request body";
                 return HttpReadStatus::IoError;
@@ -611,38 +611,8 @@ bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg) {
     return bearer_ok || x_api_key_ok;
 }
 
-bool is_client_disconnected(int fd) {
-    if (fd < 0) return true;
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLIN | POLLHUP | POLLERR
-#ifdef POLLRDHUP
-                 | POLLRDHUP
-#endif
-        ;
-    int rc = 0;
-    do {
-        rc = ::poll(&pfd, 1, 0);
-    } while (rc < 0 && errno == EINTR);
-    if (rc < 0) return true;
-    if (rc == 0) return false;
-
-    short disconnect_mask = POLLERR | POLLHUP | POLLNVAL;
-#ifdef POLLRDHUP
-    disconnect_mask |= POLLRDHUP;
-#endif
-    if ((pfd.revents & disconnect_mask) != 0) {
-        return true;
-    }
-    if ((pfd.revents & POLLIN) != 0) {
-        char b = 0;
-        const ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (n == 0) return true;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            return true;
-        }
-    }
-    return false;
+bool is_client_disconnected(socket_t fd) {
+    return compat::socket_is_disconnected(fd);
 }
 
 namespace {
@@ -714,7 +684,7 @@ const char* stop_reason_log_label(StopReasonKind k) {
 }
 
 // Shared prefill + speculative/token decode + cancellation + stop-filter + incremental tool-call core.
-void run_generation(int fd,
+void run_generation(socket_t fd,
                     GenerationParams& params,
                     models::qwen4_moe::Qwen4Engine& engine,
                     const tokenizer::Qwen4Tokenizer& tok,
@@ -738,7 +708,7 @@ void run_generation(int fd,
                          sys_prefix_hint, extra_ckpt_hints);
 
     struct SocketCancelCtx {
-        int fd;
+        socket_t fd;
     };
     SocketCancelCtx cancel_ctx{fd};
     CancelCheck cancel_check{
@@ -1046,7 +1016,7 @@ void run_generation(int fd,
                  stop_reason_log_label(res.stop_reason));
 }
 
-void handle_chat_completions(int fd,
+void handle_chat_completions(socket_t fd,
                              const std::string& body,
                              models::qwen4_moe::Qwen4Engine& engine,
                              const tokenizer::Qwen4Tokenizer& tok,
@@ -1481,7 +1451,7 @@ void handle_chat_completions(int fd,
     }
 }
 
-void handle_anthropic_messages(int fd,
+void handle_anthropic_messages(socket_t fd,
                                const std::string& body,
                                models::qwen4_moe::Qwen4Engine& engine,
                                const tokenizer::Qwen4Tokenizer& tok,
@@ -1722,35 +1692,55 @@ bool is_fast_path_peek(std::string_view peek) {
     return path == "/health" || path == "/" || path == "/v1/models";
 }
 
-bool pipe_write_fd(int pipe_fd, int client_fd) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(&client_fd);
-    size_t off = 0;
-    while (off < sizeof(client_fd)) {
-        const ssize_t n = ::write(pipe_fd, p + off, sizeof(client_fd) - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        off += static_cast<size_t>(n);
-    }
-    return true;
-}
+class SocketQueue {
+public:
+    enum class PopStatus { Ok, Timeout, Closed };
 
-bool pipe_read_fd(int pipe_fd, int& out_fd) {
-    uint8_t* p = reinterpret_cast<uint8_t*>(&out_fd);
-    size_t off = 0;
-    while (off < sizeof(out_fd)) {
-        const ssize_t n = ::read(pipe_fd, p + off, sizeof(out_fd) - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
+    bool push(socket_t fd) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_) return false;
+            q_.push_back(fd);
         }
-        if (n == 0) return false;
-        off += static_cast<size_t>(n);
+        cv_.notify_one();
+        return true;
     }
-    return true;
-}
+
+    PopStatus pop_wait(socket_t& out_fd, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        const bool woke = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                       [&]() { return !q_.empty() || closed_; });
+        if (!q_.empty()) {
+            out_fd = q_.front();
+            q_.pop_front();
+            return PopStatus::Ok;
+        }
+        if (closed_) return PopStatus::Closed;
+        return woke ? PopStatus::Closed : PopStatus::Timeout;
+    }
+
+    void close() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void drain_and_close_sockets() {
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!q_.empty()) {
+            compat::close_socket(q_.front());
+            q_.pop_front();
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<socket_t> q_;
+    bool closed_{false};
+};
 
 }  // namespace
 
@@ -1758,76 +1748,70 @@ int run_openai_server(const ServerHooks& hooks,
                       const tokenizer::Qwen4Tokenizer& tokenizer,
                       const ServerConfig& cfg,
                       std::string& err) {
-    g_stop.store(false);
-    ::signal(SIGINT, handle_signal);
-    ::signal(SIGTERM, handle_signal);
-    ::signal(SIGPIPE, SIG_IGN);
-
-    const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) {
-        err = "socket() failed: " + std::string(std::strerror(errno));
+    if (!compat::ensure_sockets_initialized()) {
+        err = "socket subsystem initialization failed";
         return 1;
     }
-    int opt = 1;
-    ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    g_stop.store(false);
+    compat::install_stop_signal_handlers(on_stop_signal);
+
+    const socket_t sfd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
+    if (sfd == kInvalidSocket) {
+        err = "socket() failed: " + compat::socket_error_string(compat::socket_last_error());
+        return 1;
+    }
+    compat::set_reuse_addr(sfd);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(cfg.port);
     if (::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
-        ::close(sfd);
+        compat::close_socket(sfd);
         err = "invalid bind host: " + cfg.host;
         return 1;
     }
     if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ::close(sfd);
-        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " + std::strerror(errno);
+        const int serr = compat::socket_last_error();
+        compat::close_socket(sfd);
+        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " + compat::socket_error_string(serr);
         return 1;
     }
     if (::listen(sfd, 32) < 0) {
-        ::close(sfd);
-        err = "listen() failed: " + std::string(std::strerror(errno));
+        const int serr = compat::socket_last_error();
+        compat::close_socket(sfd);
+        err = "listen() failed: " + compat::socket_error_string(serr);
         return 1;
     }
 
-    int work_pipe[2] = {-1, -1};
-    if (::pipe(work_pipe) != 0) {
-        ::close(sfd);
-        err = "pipe() failed: " + std::string(std::strerror(errno));
-        return 1;
-    }
-
+    SocketQueue work_queue;
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
 
     // Dedicated accept/fast-path thread so /health, /v1/models, and OPTIONS never block behind long prefills.
     std::thread accept_thread([&]() {
-        const timeval peek_tv{2, 0};
-        const timeval zero_tv{0, 0};
         while (!g_stop.load(std::memory_order_acquire)) {
-            pollfd pfd{sfd, POLLIN, 0};
-            const int prc = ::poll(&pfd, 1, 500);
+            const int prc = compat::socket_poll_read(sfd, 500);
             if (prc == 0) continue;
             if (prc < 0) {
-                if (errno == EINTR) continue;
+                if (compat::socket_err_is_eintr(compat::socket_last_error())) continue;
                 break;
             }
             sockaddr_in cli{};
             socklen_t clilen = sizeof(cli);
-            const int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clilen);
-            if (cfd < 0) {
-                if (errno == EINTR) continue;
+            const socket_t cfd = static_cast<socket_t>(::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clilen));
+            if (cfd == kInvalidSocket) {
+                if (compat::socket_err_is_eintr(compat::socket_last_error())) continue;
                 if (g_stop.load(std::memory_order_acquire)) break;
                 continue;
             }
-            int nodelay = 1;
-            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &peek_tv, sizeof(peek_tv));
-            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &peek_tv, sizeof(peek_tv));
+            compat::set_tcp_nodelay(cfd);
+            compat::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 2000);
+            compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 2000);
 
             char peek_buf[256];
-            const ssize_t pn = ::recv(cfd, peek_buf, sizeof(peek_buf), MSG_PEEK);
+            const compat::ssize_t pn = compat::socket_recv(cfd, peek_buf, sizeof(peek_buf), MSG_PEEK);
             if (pn <= 0) {
-                ::close(cfd);
+                compat::close_socket(cfd);
                 continue;
             }
             if (is_fast_path_peek(std::string_view(peek_buf, static_cast<size_t>(pn)))) {
@@ -1862,19 +1846,19 @@ int run_openai_server(const ServerHooks& hooks,
                     send_error_response(cfd, /*anthropic_format=*/false, 400, "Bad Request",
                                         "invalid_request_error", rerr.empty() ? "malformed HTTP request" : rerr);
                 }
-                ::close(cfd);
+                compat::close_socket(cfd);
                 continue;
             }
 
-            // Clear socket timeouts while queued in work_pipe so queued requests never expire behind a long generation.
-            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
-            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
-            if (!pipe_write_fd(work_pipe[1], cfd)) {
-                ::close(cfd);
+            // Clear socket timeouts while queued so queued requests never expire behind a long generation.
+            compat::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 0);
+            compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 0);
+            if (!work_queue.push(cfd)) {
+                compat::close_socket(cfd);
                 break;
             }
         }
-        ::close(work_pipe[1]);
+        work_queue.close();
     });
 
     std::fprintf(stderr, "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u, idle_sleep=%us, auth=%s)\n",
@@ -1883,12 +1867,11 @@ int run_openai_server(const ServerHooks& hooks,
 
     using Clock = std::chrono::steady_clock;
     auto last_activity = Clock::now();
-    const timeval send_tv{30, 0};
 
     while (!g_stop.load(std::memory_order_acquire)) {
-        pollfd wpfd{work_pipe[0], POLLIN, 0};
-        const int prc = ::poll(&wpfd, 1, 1000);
-        if (prc == 0) {
+        socket_t cfd = kInvalidSocket;
+        const auto pop_st = work_queue.pop_wait(cfd, 1000);
+        if (pop_st == SocketQueue::PopStatus::Timeout) {
             if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now && hooks.is_awake()) {
                 const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
                 if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {
@@ -1898,20 +1881,15 @@ int run_openai_server(const ServerHooks& hooks,
             }
             continue;
         }
-        if (prc < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        int cfd = -1;
-        if (!pipe_read_fd(work_pipe[0], cfd)) break;
+        if (pop_st == SocketQueue::PopStatus::Closed) break;
 
         // Drop already-disconnected clients before reading or waking the engine.
         if (is_client_disconnected(cfd)) {
-            ::close(cfd);
+            compat::close_socket(cfd);
             continue;
         }
 
-        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &send_tv, sizeof(send_tv));
+        compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 30000);
 
         HttpRequest req;
         std::string read_err;
@@ -1968,21 +1946,14 @@ int run_openai_server(const ServerHooks& hooks,
                                     "not_found_error", "not found");
             }
         }
-        ::close(cfd);
+        compat::close_socket(cfd);
     }
 
     g_stop.store(true, std::memory_order_release);
-    ::close(sfd);
+    compat::close_socket(sfd);
+    work_queue.close();
     if (accept_thread.joinable()) accept_thread.join();
-    // Drain any client sockets still queued in work_pipe.
-    for (;;) {
-        pollfd wpfd{work_pipe[0], POLLIN, 0};
-        if (::poll(&wpfd, 1, 0) <= 0) break;
-        int cfd = -1;
-        if (!pipe_read_fd(work_pipe[0], cfd)) break;
-        ::close(cfd);
-    }
-    ::close(work_pipe[0]);
+    work_queue.drain_and_close_sockets();
     std::fprintf(stderr, "[extensa-srv] stopped cleanly.\n");
     return 0;
 }

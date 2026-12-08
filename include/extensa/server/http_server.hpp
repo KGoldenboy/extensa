@@ -14,6 +14,14 @@ namespace extensa::server {
 inline constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
 inline constexpr size_t kMaxHttpBodyBytes = 32u << 20;  // 32 MiB
 
+#ifdef _WIN32
+using socket_t = uintptr_t;
+inline constexpr socket_t kInvalidSocket = ~static_cast<socket_t>(0);
+#else
+using socket_t = int;
+inline constexpr socket_t kInvalidSocket = -1;
+#endif
+
 struct ServerConfig {
     std::string host{"127.0.0.1"};
     uint16_t port{8087};
@@ -77,7 +85,7 @@ HttpReadStatus decode_chunked_body(std::string_view raw,
 
 // Reads an HTTP/1.1 request from a socket, handling Content-Length, Transfer-Encoding: chunked,
 // Expect: 100-continue, and 32 MiB max body size (PayloadTooLarge).
-HttpReadStatus read_http_request(int fd,
+HttpReadStatus read_http_request(socket_t fd,
                                  HttpRequest& req,
                                  int idle_timeout_ms = 30000,
                                  size_t max_body_bytes = kMaxHttpBodyBytes,
@@ -86,8 +94,8 @@ HttpReadStatus read_http_request(int fd,
 // Constant-time auth check accepting `Authorization: Bearer <key>` or `x-api-key: <key>`.
 bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);
 
-// Non-blocking peer disconnect check using poll(POLLRDHUP|POLLHUP|POLLERR) + recv(MSG_PEEK|MSG_DONTWAIT).
-bool is_client_disconnected(int fd);
+// Non-blocking peer disconnect check using poll/WSAPoll + non-blocking MSG_PEEK.
+bool is_client_disconnected(socket_t fd);
 
 // Blocking OpenAI + Anthropic-compatible HTTP/1.1 + SSE server
 // (/health, /metrics, /v1/models, /v1/chat/completions, /v1/messages).

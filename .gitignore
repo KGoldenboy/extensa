@@ -1,7 +1,11 @@
 build/
 *.o
+*.obj
 *.d
 *.a
+*.pdb
+*.ilk
+*.exe
 .ninja_deps
 .ninja_log
 build.ninja

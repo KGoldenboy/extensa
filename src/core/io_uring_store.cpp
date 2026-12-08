@@ -2,6 +2,403 @@
 
 #include "extensa/core/assert.hpp"
 
+#ifdef _WIN32
+
+#include "extensa/core/win_compat.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+
+namespace extensa {
+
+namespace {
+
+struct OverlappedSlot {
+    OVERLAPPED ov{};
+    size_t req_idx{0};
+    size_t head_skip{0};
+    uint32_t expected_read{0};
+    uint8_t* bounce_ptr{nullptr};
+};
+static_assert(offsetof(OverlappedSlot, ov) == 0, "OVERLAPPED must be the first member of OverlappedSlot");
+
+}  // namespace
+
+IoUringStore::~IoUringStore() {
+    close();
+}
+
+void IoUringStore::close() {
+    for (void* h : handles_) {
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(static_cast<HANDLE>(h));
+        }
+    }
+    handles_.clear();
+    completed_.clear();
+    if (iocp_ != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(iocp_));
+        iocp_ = nullptr;
+    }
+    if (bounce_pool_ != nullptr) {
+        compat::aligned_free_bytes(bounce_pool_);
+        bounce_pool_ = nullptr;
+    }
+    bounce_pool_bytes_ = 0;
+    queue_depth_ = 0;
+    timeout_ms_ = kDefaultTimeoutMs;
+    direct_io_ = false;
+    fallback_to_pread_ = false;
+    pread_fallback_events_ = 0;
+}
+
+bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_depth, bool use_direct_io,
+                        std::string& err) {
+    close();
+    if (paths.empty()) {
+        err = "IoUringStore::init called with empty path list";
+        return false;
+    }
+    if (queue_depth < 16) queue_depth = 16;
+
+    timeout_ms_ = kDefaultTimeoutMs;
+    if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(env_to, &end, 10);
+        if (end != env_to && *end == '\0') {
+            timeout_ms_ = static_cast<uint32_t>(std::min<unsigned long>(v, 600000ul));
+        }
+    }
+
+    HANDLE iocp = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+    if (iocp == nullptr) {
+        err = "CreateIoCompletionPort failed: " + compat::win32_error_string(::GetLastError());
+        return false;
+    }
+    iocp_ = static_cast<void*>(iocp);
+
+    auto open_all = [&](bool direct, bool& rejected_direct) -> bool {
+        rejected_direct = false;
+        const DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS |
+                            (direct ? FILE_FLAG_NO_BUFFERING : 0u);
+        handles_.reserve(paths.size());
+        for (size_t i = 0; i < paths.size(); ++i) {
+            HANDLE h = ::CreateFileA(paths[i].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, flags, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                const DWORD gle = ::GetLastError();
+                if (direct && (gle == ERROR_INVALID_PARAMETER || gle == ERROR_NOT_SUPPORTED)) {
+                    rejected_direct = true;
+                    return false;
+                }
+                err = "IoUringStore CreateFileA(" + paths[i] + ") failed: " + compat::win32_error_string(gle);
+                return false;
+            }
+            if (::CreateIoCompletionPort(h, iocp, static_cast<ULONG_PTR>(i), 0) == nullptr) {
+                const DWORD gle = ::GetLastError();
+                ::CloseHandle(h);
+                err = "CreateIoCompletionPort(associate " + paths[i] + ") failed: " + compat::win32_error_string(gle);
+                return false;
+            }
+            handles_.push_back(static_cast<void*>(h));
+        }
+        return true;
+    };
+
+    bool actual_direct = use_direct_io;
+    bool rejected_direct = false;
+    if (!open_all(actual_direct, rejected_direct)) {
+        if (rejected_direct && actual_direct) {
+            for (void* h : handles_) {
+                if (h != nullptr && h != INVALID_HANDLE_VALUE) ::CloseHandle(static_cast<HANDLE>(h));
+            }
+            handles_.clear();
+            actual_direct = false;
+            if (!open_all(false, rejected_direct)) {
+                close();
+                return false;
+            }
+        } else {
+            close();
+            return false;
+        }
+    }
+
+    queue_depth_ = queue_depth;
+    direct_io_ = actual_direct;
+    completed_.assign(queue_depth_, 0u);
+
+    if (direct_io_) {
+        bounce_pool_bytes_ = static_cast<size_t>(queue_depth_) * kMaxBounceBytes;
+        void* p = compat::aligned_alloc_bytes(kBlockAlign, bounce_pool_bytes_);
+        if (p == nullptr) {
+            err = "aligned_alloc_bytes failed for IoUringStore FILE_FLAG_NO_BUFFERING bounce pool";
+            close();
+            return false;
+        }
+        bounce_pool_ = static_cast<uint8_t*>(p);
+    }
+    return true;
+}
+
+bool IoUringStore::pread_one(const IoReadReq& r, std::string& err) const {
+    EXTENSA_ASSERT(r.file_index < handles_.size());
+    EXTENSA_ASSERT(r.dst != nullptr);
+    if (r.nbytes == 0) return true;
+
+    HANDLE h = static_cast<HANDLE>(handles_[r.file_index]);
+    HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (ev == nullptr) {
+        err = "CreateEventA failed for sync fallback: " + compat::win32_error_string(::GetLastError());
+        return false;
+    }
+
+    // Setting low bit of OVERLAPPED.hEvent suppresses posting to the associated IOCP.
+    OVERLAPPED ov{};
+    ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | 1u);
+
+    if (direct_io_) {
+        const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
+        const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
+        const uint64_t aligned_end =
+            (r.file_offset + r.nbytes + kBlockAlign - 1) & ~(static_cast<uint64_t>(kBlockAlign) - 1);
+        const DWORD read_len = static_cast<DWORD>(aligned_end - aligned_off);
+        EXTENSA_ASSERT_MSG(read_len <= kMaxBounceBytes, "direct sync fallback read exceeds bounce slot size");
+
+        alignas(kBlockAlign) uint8_t aligned_buf[kMaxBounceBytes];
+        ov.Offset = static_cast<DWORD>(aligned_off & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(aligned_off >> 32);
+
+        const BOOL ok = ::ReadFile(h, aligned_buf, read_len, nullptr, &ov);
+        if (!ok && ::GetLastError() != ERROR_IO_PENDING) {
+            const DWORD gle = ::GetLastError();
+            ::CloseHandle(ev);
+            err = "direct sync ReadFile fallback failed: " + compat::win32_error_string(gle);
+            return false;
+        }
+        DWORD xfer = 0;
+        if (!::GetOverlappedResult(h, &ov, &xfer, TRUE)) {
+            const DWORD gle = ::GetLastError();
+            ::CloseHandle(ev);
+            err = "direct sync GetOverlappedResult failed: " + compat::win32_error_string(gle);
+            return false;
+        }
+        ::CloseHandle(ev);
+        if (static_cast<uint64_t>(xfer) < head_skip + r.nbytes) {
+            err = "short direct sync fallback read";
+            return false;
+        }
+        std::memcpy(r.dst, aligned_buf + head_skip, r.nbytes);
+        return true;
+    }
+
+    ov.Offset = static_cast<DWORD>(r.file_offset & 0xFFFFFFFFull);
+    ov.OffsetHigh = static_cast<DWORD>(r.file_offset >> 32);
+    const BOOL ok = ::ReadFile(h, r.dst, static_cast<DWORD>(r.nbytes), nullptr, &ov);
+    if (!ok && ::GetLastError() != ERROR_IO_PENDING) {
+        const DWORD gle = ::GetLastError();
+        ::CloseHandle(ev);
+        err = "buffered sync ReadFile fallback failed: " + compat::win32_error_string(gle);
+        return false;
+    }
+    DWORD xfer = 0;
+    if (!::GetOverlappedResult(h, &ov, &xfer, TRUE)) {
+        const DWORD gle = ::GetLastError();
+        ::CloseHandle(ev);
+        err = "buffered sync GetOverlappedResult failed: " + compat::win32_error_string(gle);
+        return false;
+    }
+    ::CloseHandle(ev);
+    if (static_cast<uint32_t>(xfer) != r.nbytes) {
+        err = "short buffered sync fallback read";
+        return false;
+    }
+    return true;
+}
+
+bool IoUringStore::read_batch_pread(const IoReadReq* reqs, size_t count, std::string& err) const {
+    for (size_t i = 0; i < count; ++i) {
+        if (!pread_one(reqs[i], err)) return false;
+    }
+    return true;
+}
+
+bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& err) {
+    EXTENSA_ASSERT(iocp_ != nullptr || fallback_to_pread_);
+    if (count == 0) return true;
+    if (fallback_to_pread_) {
+        return read_batch_pread(reqs, count, err);
+    }
+    if (timeout_ms_ == 0u) {
+        fallback_to_pread_ = true;
+        ++pread_fallback_events_;
+        return read_batch_pread(reqs, count, err);
+    }
+
+    HANDLE iocp = static_cast<HANDLE>(iocp_);
+    std::vector<OverlappedSlot> slots(queue_depth_);
+    std::vector<OVERLAPPED_ENTRY> entries(queue_depth_);
+
+    auto drain_inflight = [&](size_t inflight) {
+        if (inflight == 0) return;
+        for (void* h : handles_) {
+            if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+                (void) ::CancelIoEx(static_cast<HANDLE>(h), nullptr);
+            }
+        }
+        size_t drained = 0;
+        while (drained < inflight) {
+            ULONG removed = 0;
+            if (!::GetQueuedCompletionStatusEx(iocp, entries.data(),
+                                               static_cast<ULONG>(inflight - drained),
+                                               &removed, kDefaultTimeoutMs, FALSE) ||
+                removed == 0) {
+                break;
+            }
+            drained += removed;
+        }
+    };
+
+    size_t offset = 0;
+    while (offset < count) {
+        const size_t batch = std::min(count - offset, static_cast<size_t>(queue_depth_));
+        std::fill(completed_.begin(), completed_.begin() + static_cast<ptrdiff_t>(batch), uint8_t{0});
+        size_t submitted = 0;
+
+        for (size_t i = 0; i < batch; ++i) {
+            const auto& r = reqs[offset + i];
+            EXTENSA_ASSERT(r.file_index < handles_.size());
+            EXTENSA_ASSERT(r.dst != nullptr);
+
+            OverlappedSlot& slot = slots[i];
+            slot.ov = OVERLAPPED{};
+            slot.req_idx = offset + i;
+
+            void* read_buf = nullptr;
+            uint64_t read_off = 0;
+            uint32_t read_len = 0;
+
+            if (direct_io_) {
+                const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
+                const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
+                const uint64_t aligned_end =
+                    (r.file_offset + r.nbytes + kBlockAlign - 1) & ~(static_cast<uint64_t>(kBlockAlign) - 1);
+                read_len = static_cast<uint32_t>(aligned_end - aligned_off);
+                EXTENSA_ASSERT_MSG(read_len <= kMaxBounceBytes, "direct I/O read exceeds bounce slot size");
+
+                uint8_t* bslot = bounce_pool_ + i * kMaxBounceBytes;
+                slot.head_skip = head_skip;
+                slot.expected_read = read_len;
+                slot.bounce_ptr = bslot;
+                read_buf = bslot;
+                read_off = aligned_off;
+            } else {
+                slot.head_skip = 0;
+                slot.expected_read = r.nbytes;
+                slot.bounce_ptr = nullptr;
+                read_buf = r.dst;
+                read_off = r.file_offset;
+                read_len = r.nbytes;
+            }
+
+            slot.ov.Offset = static_cast<DWORD>(read_off & 0xFFFFFFFFull);
+            slot.ov.OffsetHigh = static_cast<DWORD>(read_off >> 32);
+
+            HANDLE h = static_cast<HANDLE>(handles_[r.file_index]);
+            const BOOL ok = ::ReadFile(h, read_buf, static_cast<DWORD>(read_len), nullptr, &slot.ov);
+            if (!ok) {
+                const DWORD gle = ::GetLastError();
+                if (gle != ERROR_IO_PENDING) {
+                    err = "IOCP ReadFile failed: " + compat::win32_error_string(gle);
+                    drain_inflight(submitted);
+                    return false;
+                }
+            }
+            // Note: without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, both synchronous TRUE and
+            // ERROR_IO_PENDING post a completion packet to the IOCP.
+            ++submitted;
+        }
+
+        size_t completed = 0;
+        bool batch_ok = true;
+        while (completed < submitted) {
+            ULONG removed = 0;
+            const BOOL gq_ok = ::GetQueuedCompletionStatusEx(
+                iocp, entries.data(), static_cast<ULONG>(submitted - completed),
+                &removed, static_cast<DWORD>(timeout_ms_), FALSE);
+            if (!gq_ok) {
+                const DWORD gle = ::GetLastError();
+                drain_inflight(submitted - completed);
+                if (gle == WAIT_TIMEOUT && batch_ok) {
+                    fallback_to_pread_ = true;
+                    ++pread_fallback_events_;
+                    for (size_t i = 0; i < batch; ++i) {
+                        if (!completed_[i]) {
+                            if (!pread_one(reqs[offset + i], err)) return false;
+                        }
+                    }
+                    return read_batch_pread(reqs + offset + batch, count - (offset + batch), err);
+                }
+                if (batch_ok) {
+                    err = "GetQueuedCompletionStatusEx failed: " + compat::win32_error_string(gle);
+                }
+                return false;
+            }
+            for (ULONG e = 0; e < removed; ++e) {
+                OVERLAPPED* lpov = entries[e].lpOverlapped;
+                ++completed;
+                if (lpov == nullptr) {
+                    if (batch_ok) {
+                        err = "IOCP returned null OVERLAPPED pointer";
+                        batch_ok = false;
+                    }
+                    continue;
+                }
+                auto* slot = reinterpret_cast<OverlappedSlot*>(lpov);
+                const size_t slot_idx = static_cast<size_t>(slot - slots.data());
+                const auto& r = reqs[slot->req_idx];
+                HANDLE h = static_cast<HANDLE>(handles_[r.file_index]);
+
+                DWORD xfer = 0;
+                if (!::GetOverlappedResult(h, lpov, &xfer, FALSE)) {
+                    const DWORD gle = ::GetLastError();
+                    if (batch_ok) {
+                        err = "IOCP overlapped read failed: " + compat::win32_error_string(gle);
+                        batch_ok = false;
+                    }
+                    continue;
+                }
+                if (direct_io_) {
+                    if (static_cast<uint64_t>(xfer) < slot->head_skip + r.nbytes) {
+                        if (batch_ok) {
+                            err = "short direct IOCP read";
+                            batch_ok = false;
+                        }
+                        continue;
+                    }
+                    std::memcpy(r.dst, slot->bounce_ptr + slot->head_skip, r.nbytes);
+                } else if (static_cast<uint32_t>(xfer) != r.nbytes) {
+                    if (batch_ok) {
+                        err = "short buffered IOCP read";
+                        batch_ok = false;
+                    }
+                    continue;
+                }
+                if (slot_idx < batch) completed_[slot_idx] = 1u;
+            }
+        }
+        if (!batch_ok) return false;
+        offset += batch;
+    }
+    return true;
+}
+
+}  // namespace extensa
+
+#else  // !_WIN32 (Linux liburing with timeout + pread fallback — untouched)
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -313,3 +710,5 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
 }
 
 }  // namespace extensa
+
+#endif  // _WIN32

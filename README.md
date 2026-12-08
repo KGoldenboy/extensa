@@ -49,12 +49,13 @@ Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usabl
 ## Quickstart
 
 ### Requirements
-- **Linux x86_64** with an **NVIDIA Blackwell GPU** (`sm_120a`: RTX 5060 / 5070 / 5080 / 5090 / PRO 5000, ≥ 8 GB VRAM — primary tested target) or **experimental RTX 30xx/40xx** (`sm_86` / `sm_89`, auto-detected by `configure.py` with bit-exact SWAR FP4/FP8 unpacking)
+- **Linux x86_64** or **Windows 10/11 x64 (native MSVC + Ninja + IOCP)** with an **NVIDIA Blackwell GPU** (`sm_120a`: RTX 5060 / 5070 / 5080 / 5090 / PRO 5000, ≥ 8 GB VRAM — primary tested target) or **experimental RTX 30xx/40xx** (`sm_86` / `sm_89`, auto-detected by `configure.py` with bit-exact SWAR FP4/FP8 unpacking)
 - **x86_64 CPU** with `AVX2` + `FMA` + `F16C` (AMD Ryzen & Intel Haswell+; `AVX-VNNI` auto-detected when available; 32 GB+ system RAM recommended for 8–16 GB GPUs)
-- **Build tools:** CUDA Toolkit 13.0+ (12.x+ for `sm_86`/`sm_89`), `g++` (C++20), `ninja`, `liburing`, `libpcre2`, and `python3` (only to generate `build.ninja`)
+- **Build tools (Linux):** CUDA Toolkit 13.0+ (12.x+ for `sm_86`/`sm_89`), `g++` (C++20), `ninja`, `liburing`, `libpcre2`, and `python3` (only to generate `build.ninja`)
   - **Arch / Omarchy:** `sudo pacman -S ninja liburing pcre2`
   - **Ubuntu / Debian:** `sudo apt install ninja-build liburing-dev libpcre2-dev`
   - **Fedora:** `sudo dnf install ninja-build liburing-devel pcre2-devel`
+- **Build tools (Windows):** Visual Studio 2022/2026 (`cl.exe` x64, no MSYS/MinGW required), CUDA Toolkit 12.x/13.0+, `ninja`, `python3`, and `pcre2` (via `vcpkg install pcre2:x64-windows`)
 - **Model weights (~46 GB NVMe total):**
   - Target (`~44 GB`): [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
   - Drafter (`~2 GB`, optional, strongly recommended): [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
@@ -73,6 +74,19 @@ ninja
 hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/models/qwen4-35b-a3b-nvfp4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwen4-35b-a3b-dflash2
 ```
+
+#### Windows (Native MSVC + Ninja + IOCP)
+Open an **x64 Native Tools Command Prompt for VS 2022/2026** (or run `vcvars64.bat`), install PCRE2 with `vcpkg`, and build natively — no MSYS2 or MinGW required:
+```bat
+vcpkg install pcre2:x64-windows
+
+python configure.py --models=qwen4_moe --pcre2-dir C:\vcpkg\installed\x64-windows
+ninja
+
+:: Ensure pcre2-8.dll is on PATH (or pass --pcre2-static with pcre2:x64-windows-static)
+build\extensa-test.exe
+```
+Windows uses native **IOCP overlapped async I/O** (`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`, or `--buffered-ple`), **Winsock2** (`WSAPoll`), `CreateFileMappingA`/`MapViewOfFile`, `GetLogicalProcessorInformationEx` hybrid P+E core discovery, and dynamic `vulkan-1.dll` loading for opt-in Vulkan iGPU offload (`EXTENSA_IGPU=1`).
 
 ### 2. Start the OpenAI + Anthropic-Compatible Server
 ```bash

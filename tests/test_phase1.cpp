@@ -1,3 +1,5 @@
+#define EXTENSA_WIN_COMPAT_NET
+#include "extensa/core/win_compat.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/json.hpp"
@@ -22,15 +24,13 @@
 #include "extensa/ops/philox.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -92,7 +92,7 @@ void test_real_qwen4_metadata_and_tokenizer() {
     std::string model_dir;
     if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
         model_dir = env_dir;
-    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    } else if (const char* home = extensa::compat::user_home_dir(); home && home[0] != '\0') {
         model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
     }
     if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
@@ -3441,7 +3441,7 @@ void test_top3_json_schema_grammar() {
     std::string model_dir;
     if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
         model_dir = env_dir;
-    } else if (const char* home = std::getenv("HOME")) {
+    } else if (const char* home = extensa::compat::user_home_dir()) {
         model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
     }
     size_t tok_forced = 0;
@@ -3569,7 +3569,7 @@ void test_tool_calling() {
     std::string model_dir;
     if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
         model_dir = env_dir;
-    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    } else if (const char* home = extensa::compat::user_home_dir(); home && home[0] != '\0') {
         model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
     }
     if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
@@ -3877,7 +3877,7 @@ void test_tool_choice_runner() {
     std::string model_dir;
     if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
         model_dir = env_dir;
-    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    } else if (const char* home = extensa::compat::user_home_dir(); home && home[0] != '\0') {
         model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
     }
     if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
@@ -4373,8 +4373,8 @@ void test_http_transport_helpers() {
 
     // 3. Socketpair tests: Expect: 100-continue, chunked read_http_request, 413 without 100-continue, is_client_disconnected
     {
-        int fds[2] = {-1, -1};
-        EXTENSA_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
+        EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
         EXTENSA_ASSERT(!is_client_disconnected(fds[0]));
 
         std::string continue_reply;
@@ -4383,12 +4383,14 @@ void test_http_transport_helpers() {
                 "POST /v1/messages HTTP/1.1\r\n"
                 "Content-Length: 13\r\n"
                 "Expect: 100-continue\r\n\r\n";
-            EXTENSA_ASSERT(::send(fds[1], h.data(), h.size(), 0) == static_cast<ssize_t>(h.size()));
+            EXTENSA_ASSERT(extensa::compat::socket_send(fds[1], h.data(), h.size()) ==
+                           static_cast<extensa::compat::ssize_t>(h.size()));
             char buf[64]{};
-            const ssize_t n = ::recv(fds[1], buf, sizeof(buf), 0);
+            const extensa::compat::ssize_t n = extensa::compat::socket_recv(fds[1], buf, sizeof(buf), 0);
             if (n > 0) continue_reply.assign(buf, static_cast<size_t>(n));
             const std::string body = "{\"hello\":123}";
-            EXTENSA_ASSERT(::send(fds[1], body.data(), body.size(), 0) == static_cast<ssize_t>(body.size()));
+            EXTENSA_ASSERT(extensa::compat::socket_send(fds[1], body.data(), body.size()) ==
+                           static_cast<extensa::compat::ssize_t>(body.size()));
         });
         HttpRequest req;
         std::string err;
@@ -4397,29 +4399,30 @@ void test_http_transport_helpers() {
         EXTENSA_ASSERT_MSG(st == HttpReadStatus::Ok, err.c_str());
         EXTENSA_ASSERT(continue_reply == "HTTP/1.1 100 Continue\r\n\r\n");
         EXTENSA_ASSERT(req.body == "{\"hello\":123}");
-        ::close(fds[1]);
+        extensa::compat::close_socket(fds[1]);
         EXTENSA_ASSERT(is_client_disconnected(fds[0]));
-        ::close(fds[0]);
+        extensa::compat::close_socket(fds[0]);
     }
     {
         // Oversized Content-Length + Expect: 100-continue -> immediate PayloadTooLarge without sending 100 Continue
-        int fds[2] = {-1, -1};
-        EXTENSA_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
+        EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
         const std::string h =
             "POST /v1/messages HTTP/1.1\r\n"
             "Content-Length: 2048\r\n"
             "Expect: 100-continue\r\n\r\n";
-        EXTENSA_ASSERT(::send(fds[1], h.data(), h.size(), 0) == static_cast<ssize_t>(h.size()));
+        EXTENSA_ASSERT(extensa::compat::socket_send(fds[1], h.data(), h.size()) ==
+                       static_cast<extensa::compat::ssize_t>(h.size()));
         HttpRequest req;
         const auto st = read_http_request(fds[0], req, /*idle_timeout_ms=*/2000, /*max_body_bytes=*/128);
         EXTENSA_ASSERT(st == HttpReadStatus::PayloadTooLarge && req.path == "/v1/messages");
-        ::close(fds[0]);
-        ::close(fds[1]);
+        extensa::compat::close_socket(fds[0]);
+        extensa::compat::close_socket(fds[1]);
     }
     {
         // Chunked request streamed in tiny pieces over socketpair
-        int fds[2] = {-1, -1};
-        EXTENSA_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
+        EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
         std::thread cli([&]() {
             const std::string full =
                 "POST /v1/chat/completions HTTP/1.1\r\n"
@@ -4429,15 +4432,16 @@ void test_http_transport_helpers() {
                 "0\r\n\r\n";
             for (size_t i = 0; i < full.size(); i += 5) {
                 const size_t n = std::min<size_t>(5, full.size() - i);
-                EXTENSA_ASSERT(::send(fds[1], full.data() + i, n, 0) == static_cast<ssize_t>(n));
+                EXTENSA_ASSERT(extensa::compat::socket_send(fds[1], full.data() + i, n) ==
+                               static_cast<extensa::compat::ssize_t>(n));
             }
         });
         HttpRequest req;
         const auto st = read_http_request(fds[0], req, /*idle_timeout_ms=*/5000, /*max_body_bytes=*/1024);
         cli.join();
         EXTENSA_ASSERT(st == HttpReadStatus::Ok && req.chunked && req.body == "{\"a\":1}");
-        ::close(fds[0]);
-        ::close(fds[1]);
+        extensa::compat::close_socket(fds[0]);
+        extensa::compat::close_socket(fds[1]);
     }
 
     // 4. StopSequenceFilter::matched() / matched_stop()
@@ -4565,7 +4569,10 @@ void test_p1_cpu_topology_physical_cores() {
 void test_p1_iouring_timeout_and_pread_fallback() {
     using namespace extensa;
 
-    const std::string tmp_path = "/tmp/extensa-test-iouring-fallback-" + std::to_string(::getpid()) + ".bin";
+    const std::string tmp_path =
+        (std::filesystem::temp_directory_path() /
+         ("extensa-test-iouring-fallback-" + std::to_string(compat::current_pid()) + ".bin"))
+            .string();
     constexpr size_t kFileBytes = 65536u;
     std::vector<uint8_t> ref(kFileBytes);
     for (size_t i = 0; i < kFileBytes; ++i) {
@@ -4583,9 +4590,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     const bool had_env = (prev_env != nullptr);
     auto restore_env = [&]() {
         if (had_env) {
-            ::setenv("EXTENSA_IOURING_TIMEOUT_MS", saved_env.c_str(), 1);
+            compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", saved_env.c_str());
         } else {
-            ::unsetenv("EXTENSA_IOURING_TIMEOUT_MS");
+            compat::unset_env("EXTENSA_IOURING_TIMEOUT_MS");
         }
     };
 
@@ -4616,7 +4623,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     std::string err;
 
     // A. Happy path with configured env timeout
-    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "5000", 1);
+    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "5000");
     {
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
@@ -4630,7 +4637,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     }
 
     // B. Timeout -> pread() fallback (buffered) + subsequent calls stay on pread()
-    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "0", 1);
+    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "0");
     {
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
@@ -4649,8 +4656,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         verify_buffers(reqs, bufs);
     }
 
-    // C. Timeout -> pread() fallback (O_DIRECT if supported by /tmp, else buffered)
-    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "0", 1);
+    // C. Timeout -> pread() fallback (O_DIRECT if supported by temp dir, else buffered)
+    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "0");
     {
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/true, err), err.c_str());
@@ -4662,8 +4669,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         verify_buffers(reqs, bufs);
     }
 
+#ifndef _WIN32
     // D. Genuine stalled kernel CQE on an empty pipe times out in ~50 ms instead of hanging forever
-    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "50", 1);
+    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "50");
     {
         int pfd[2] = {-1, -1};
         EXTENSA_ASSERT(::pipe(pfd) == 0);
@@ -4683,6 +4691,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         ::close(pfd[0]);
         ::close(pfd[1]);
     }
+#endif
 
     restore_env();
     std::filesystem::remove(tmp_path);
@@ -4742,8 +4751,74 @@ void test_p1_ple_cache_layout() {
     std::printf("[PASS] p1_ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
 }
 
+void test_platform_compat_and_async_store() {
+    using namespace extensa;
+
+    // 1. Aligned allocation (4 KiB and 2 MiB)
+    void* p4k = compat::aligned_alloc_bytes(4096, 16384);
+    EXTENSA_ASSERT(p4k != nullptr && (reinterpret_cast<uintptr_t>(p4k) % 4096u) == 0);
+    std::memset(p4k, 0xA5, 16384);
+    compat::aligned_free_bytes(p4k);
+
+    void* p2m = compat::aligned_alloc_bytes(2ull << 20, 4ull << 20);
+    EXTENSA_ASSERT(p2m != nullptr && (reinterpret_cast<uintptr_t>(p2m) % (2ull << 20)) == 0);
+    compat::advise_hugepage(p2m, 4ull << 20);
+    compat::aligned_free_bytes(p2m);
+
+    // 2. Host memory and disk space queries
+    uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
+    compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
+    EXTENSA_ASSERT(mem_tot > 0 && mem_avail > 0);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    uint64_t free_disk = 0;
+    EXTENSA_ASSERT(compat::query_free_disk_bytes(tmp_dir.string().c_str(), free_disk));
+    EXTENSA_ASSERT(free_disk > 0);
+
+    // 3. IoUringStore (io_uring on Linux, IOCP on Windows): unaligned multi-read batch + EOF tail read
+    const auto tmp_file = tmp_dir / "extensa_async_store_test.bin";
+    constexpr size_t kFileBytes = 65536u + 333u;  // Deliberately non-sector-aligned EOF!
+    std::vector<uint8_t> golden(kFileBytes);
+    for (size_t i = 0; i < kFileBytes; ++i) {
+        golden[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    {
+        std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
+        EXTENSA_ASSERT(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(golden.data()), static_cast<std::streamsize>(golden.size()));
+        EXTENSA_ASSERT(ofs.good());
+    }
+
+    const uint64_t offsets[] = {0u, 17u, 4095u, 4096u, 12345u, 32768u - 64u, kFileBytes - 128u};
+    const uint32_t lengths[] = {128u, 256u, 512u, 128u, 1024u, 300u, 128u};
+    constexpr size_t kNumReqs = sizeof(offsets) / sizeof(offsets[0]);
+
+    for (bool try_direct : {true, false}) {
+        IoUringStore store;
+        std::string err;
+        EXTENSA_ASSERT_MSG(store.init({tmp_file.string()}, 32, try_direct, err), err.c_str());
+        EXTENSA_ASSERT(store.file_count() == 1);
+
+        std::vector<std::vector<uint8_t>> bufs(kNumReqs);
+        std::vector<IoReadReq> reqs(kNumReqs);
+        for (size_t i = 0; i < kNumReqs; ++i) {
+            bufs[i].assign(lengths[i], 0u);
+            reqs[i] = IoReadReq{0u, offsets[i], lengths[i], bufs[i].data()};
+        }
+        EXTENSA_ASSERT_MSG(store.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        for (size_t i = 0; i < kNumReqs; ++i) {
+            EXTENSA_ASSERT(std::memcmp(bufs[i].data(), golden.data() + offsets[i], lengths[i]) == 0);
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_file, ec);
+    std::printf("[PASS] platform_compat_and_async_store (aligned alloc, mem/disk, async batch+EOF parity)\n");
+}
+
 int main() {
     test_json();
+    test_platform_compat_and_async_store();
     test_tool_calling();
     test_streaming_tool_call_parser();
     test_tool_choice_runner();

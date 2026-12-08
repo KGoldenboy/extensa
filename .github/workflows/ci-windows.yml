@@ -1,0 +1,41 @@
+name: Windows MSVC Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja & PCRE2 (vcpkg)
+        shell: cmd
+        run: |
+          choco install -y ninja
+          vcpkg install pcre2:x64-windows
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.8.0'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+
+      - name: Configure Ninja build (MSVC + NVCC)
+        shell: cmd
+        run: |
+          python configure.py --models=qwen4_moe --cuda-arch=89 --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows"
+
+      - name: Build extensa.exe and extensa-test.exe
+        shell: cmd
+        run: |
+          ninja
+          dir build\extensa.exe build\extensa-test.exe

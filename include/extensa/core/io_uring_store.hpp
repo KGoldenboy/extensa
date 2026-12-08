@@ -5,7 +5,9 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
 struct io_uring;
+#endif
 
 namespace extensa {
 
@@ -16,9 +18,9 @@ struct IoReadReq {
     void* dst{nullptr};
 };
 
-// High-throughput asynchronous SSD reader built on Linux io_uring.
-// Supports O_DIRECT (zero page-cache pollution on 30 GiB RAM laptops) via
-// pre-allocated 4 KiB-aligned bounce slabs, or buffered io_uring reads.
+// High-throughput asynchronous SSD reader built on Linux io_uring or Windows IOCP.
+// Supports unbuffered direct I/O (O_DIRECT on Linux, FILE_FLAG_NO_BUFFERING on Windows)
+// via pre-allocated 4 KiB-aligned bounce slabs, or buffered async reads.
 class IoUringStore {
 public:
     IoUringStore() = default;
@@ -41,12 +43,23 @@ public:
     uint64_t pread_fallback_events() const { return pread_fallback_events_; }
 
     bool direct_io() const { return direct_io_; }
+#ifdef _WIN32
+    size_t file_count() const { return handles_.size(); }
+#else
     size_t file_count() const { return fds_.size(); }
+#endif
 
 private:
     static constexpr size_t kBlockAlign = 4096;
     static constexpr size_t kMaxBounceBytes = 16384;  // Fits any unaligned read up to 12 KiB
 
+    bool pread_one(const IoReadReq& r, std::string& err) const;
+    bool read_batch_pread(const IoReadReq* reqs, size_t count, std::string& err) const;
+
+#ifdef _WIN32
+    void* iocp_{nullptr};
+    std::vector<void*> handles_;
+#else
     struct Pending {
         size_t req_idx{0};
         size_t head_skip{0};
@@ -54,12 +67,10 @@ private:
         uint8_t* bounce_ptr{nullptr};
     };
 
-    bool pread_one(const IoReadReq& r, std::string& err) const;
-    bool read_batch_pread(const IoReadReq* reqs, size_t count, std::string& err) const;
-
     io_uring* ring_{nullptr};
     std::vector<int> fds_;
     std::vector<Pending> pending_;
+#endif
     std::vector<uint8_t> completed_;
     uint32_t queue_depth_{0};
     uint32_t timeout_ms_{kDefaultTimeoutMs};

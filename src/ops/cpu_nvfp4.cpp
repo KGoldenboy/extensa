@@ -1,8 +1,7 @@
 #include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/core/win_compat.hpp"
 
 #include <immintrin.h>
-#include <pthread.h>
-#include <sched.h>
 
 #include <algorithm>
 #include <chrono>
@@ -49,6 +48,7 @@ inline const float* fp8_lut() {
     return lut.v;
 }
 
+#ifndef _WIN32
 // Parse Linux sysfs CPU list file (e.g. "0-5" or "0,2-5,8") into vector of CPU IDs.
 void parse_cpu_list_file(const char* path, std::vector<uint32_t>& out) {
     std::ifstream ifs(path);
@@ -58,9 +58,10 @@ void parse_cpu_list_file(const char* path, std::vector<uint32_t>& out) {
     std::vector<uint32_t> parsed = parse_cpu_list_string(line);
     out.insert(out.end(), parsed.begin(), parsed.end());
 }
+#endif
 
 // Stage 5A: Branchless 8-wide AVX2 UE4M3 -> FP32 scale decode (0 LUT loads, 100% bit-exact for all 128 UE4M3 codes!)
-__attribute__((always_inline)) inline __m256 decode_ue4m3_x8_avx2(const uint8_t* __restrict__ p) {
+EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_avx2(const uint8_t* EXTENSA_RESTRICT p) {
     const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
     const __m256i u = _mm256_and_si256(_mm256_cvtepu8_epi32(raw8), _mm256_set1_epi32(0x7F));
     const __m256i norm_bits = _mm256_add_epi32(_mm256_slli_epi32(u, 20), _mm256_set1_epi32(120 << 23));
@@ -73,7 +74,7 @@ __attribute__((always_inline)) inline __m256 decode_ue4m3_x8_avx2(const uint8_t*
 }
 
 // Stage 5A: Fast 8-wide AVX2 SiLU(x) = x / (1 + exp(-x)) using degree-5 minimax exp2f (max err < 1e-6, ~20x faster than libm!)
-__attribute__((always_inline)) inline __m256 fast_silu_x8_avx2(__m256 x) {
+EXTENSA_FORCEINLINE __m256 fast_silu_x8_avx2(__m256 x) {
     const __m256 neg_x = _mm256_sub_ps(_mm256_setzero_ps(), x);
     const __m256 clamped = _mm256_max_ps(_mm256_set1_ps(-87.0f), _mm256_min_ps(_mm256_set1_ps(87.0f), neg_x));
     const __m256 t = _mm256_mul_ps(clamped, _mm256_set1_ps(1.4426950408889634f));  // log2(e)
@@ -92,9 +93,9 @@ __attribute__((always_inline)) inline __m256 fast_silu_x8_avx2(__m256 x) {
 }
 
 // Inline single-group (16-element) q8_16 quantization: used both for x_batch and fused inline inside Stage 56!
-__attribute__((always_inline)) inline void quantize_one_group_q8_16(const float* __restrict__ xg,
-                                                                    int8_t* __restrict__ q_even,
-                                                                    int8_t* __restrict__ q_odd,
+EXTENSA_FORCEINLINE void quantize_one_group_q8_16(const float* EXTENSA_RESTRICT xg,
+                                                                    int8_t* EXTENSA_RESTRICT q_even,
+                                                                    int8_t* EXTENSA_RESTRICT q_odd,
                                                                     int32_t& bias12_out,
                                                                     float& scale_out) {
     const __m256 kSignMask = _mm256_set1_ps(-0.0f);
@@ -130,12 +131,12 @@ __attribute__((always_inline)) inline void quantize_one_group_q8_16(const float*
     _mm_storeh_pi(reinterpret_cast<__m64*>(q_odd), _mm_castsi128_ps(split));
 }
 
-void quantize_split_q8_16(const float* __restrict__ x,
+void quantize_split_q8_16(const float* EXTENSA_RESTRICT x,
                           uint32_t n,
-                          int8_t* __restrict__ q_even,
-                          int8_t* __restrict__ q_odd,
-                          int32_t* __restrict__ bias12,
-                          float* __restrict__ scales) {
+                          int8_t* EXTENSA_RESTRICT q_even,
+                          int8_t* EXTENSA_RESTRICT q_odd,
+                          int32_t* EXTENSA_RESTRICT bias12,
+                          float* EXTENSA_RESTRICT scales) {
     const uint32_t ng = n >> 4;
     for (uint32_t g = 0; g < ng; ++g) {
         quantize_one_group_q8_16(x + g * 16u, q_even + g * 8u, q_odd + g * 8u, bias12[g], scales[g]);
@@ -143,7 +144,7 @@ void quantize_split_q8_16(const float* __restrict__ x,
 }
 
 // Stage 5A: 256-bit 8-group Bias-12 Unsigned-LUT AVX-VNNI dot (1 full 64B cache line / 128 weights per call!)
-__attribute__((always_inline)) inline __m256i dot8_vnni_u8(
+EXTENSA_FORCEINLINE __m256i dot8_vnni_u8(
     __m256i u0_ev, __m256i u0_od, __m256i u1_ev, __m256i u1_od,
     __m256i xe0, __m256i xo0, __m256i xe1, __m256i xo1, __m256i bias8) {
 #ifdef __AVXVNNI__
@@ -166,24 +167,24 @@ __attribute__((always_inline)) inline __m256i dot8_vnni_u8(
 #endif
 }
 
-__attribute__((always_inline)) inline float hsum_m128(__m128 v) {
+EXTENSA_FORCEINLINE float hsum_m128(__m128 v) {
     __m128 shuf = _mm_movehdup_ps(v);
     __m128 sums = _mm_add_ps(v, shuf);
     shuf = _mm_movehl_ps(shuf, sums);
     return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
 }
 
-__attribute__((always_inline)) inline float hsum_m256(__m256 v) {
+EXTENSA_FORCEINLINE float hsum_m256(__m256 v) {
     return hsum_m128(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
 }
 
 // 1-Row 8-group 256-bit AVX-VNNI dot product (with clean tail for num_groups % 8 != 0)
-inline float nvfp4_row_dot_avx2(const uint8_t* __restrict__ w_data,
-                                const uint8_t* __restrict__ w_scales,
-                                const int8_t* __restrict__ x_even,
-                                const int8_t* __restrict__ x_odd,
-                                const int32_t* __restrict__ x_bias12,
-                                const float* __restrict__ x_scales,
+inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
+                                const uint8_t* EXTENSA_RESTRICT w_scales,
+                                const int8_t* EXTENSA_RESTRICT x_even,
+                                const int8_t* EXTENSA_RESTRICT x_odd,
+                                const int32_t* EXTENSA_RESTRICT x_bias12,
+                                const float* EXTENSA_RESTRICT x_scales,
                                 uint32_t num_groups) {
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
@@ -230,14 +231,14 @@ inline float nvfp4_row_dot_avx2(const uint8_t* __restrict__ w_data,
 }
 
 // 4-Row ILP 8-group 256-bit AVX-VNNI dot: loads x ONCE across 4 weight rows (zero spills, 256-bit FMA, branchless UE4M3!)
-inline void nvfp4_row_dot4_avx2(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
-                                const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
-                                const uint8_t* __restrict__ w2, const uint8_t* __restrict__ s2,
-                                const uint8_t* __restrict__ w3, const uint8_t* __restrict__ s3,
-                                const int8_t* __restrict__ x_even,
-                                const int8_t* __restrict__ x_odd,
-                                const int32_t* __restrict__ x_bias12,
-                                const float* __restrict__ x_scales,
+inline void nvfp4_row_dot4_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                const uint8_t* EXTENSA_RESTRICT w2, const uint8_t* EXTENSA_RESTRICT s2,
+                                const uint8_t* EXTENSA_RESTRICT w3, const uint8_t* EXTENSA_RESTRICT s3,
+                                const int8_t* EXTENSA_RESTRICT x_even,
+                                const int8_t* EXTENSA_RESTRICT x_odd,
+                                const int32_t* EXTENSA_RESTRICT x_bias12,
+                                const float* EXTENSA_RESTRICT x_scales,
                                 uint32_t num_groups,
                                 float out[4]) {
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
@@ -292,16 +293,16 @@ inline void nvfp4_row_dot4_avx2(const uint8_t* __restrict__ w0, const uint8_t* _
 // Stage 5A: Templated Zero-Spill 2-Row x K-Token (K in {1,2,3,4}) 8-group 256-bit AVX-VNNI microkernel!
 // Holds all 2*K <= 8 YMM accumulators strictly in registers (zero stack spills!), unpacks weights ONCE per K tokens!
 template <uint32_t K>
-inline void nvfp4_row_dot2_k_avx2(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
-                                  const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
-                                  const int8_t* __restrict__ x_even_base,
-                                  const int8_t* __restrict__ x_odd_base,
-                                  const int32_t* __restrict__ x_bias12_base,
-                                  const float* __restrict__ x_scales_base,
-                                  const uint32_t* __restrict__ tok_ids,
+inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                  const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                  const int8_t* EXTENSA_RESTRICT x_even_base,
+                                  const int8_t* EXTENSA_RESTRICT x_odd_base,
+                                  const int32_t* EXTENSA_RESTRICT x_bias12_base,
+                                  const float* EXTENSA_RESTRICT x_scales_base,
+                                  const uint32_t* EXTENSA_RESTRICT tok_ids,
                                   uint32_t num_groups,
-                                  float* __restrict__ out0,
-                                  float* __restrict__ out1) {
+                                  float* EXTENSA_RESTRICT out0,
+                                  float* EXTENSA_RESTRICT out1) {
     static_assert(K >= 1u && K <= 4u);
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
@@ -386,17 +387,17 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* __restrict__ w0, const uint8_t*
 }
 
 // Dispatch wrapper for arbitrary cnt >= 1 using zero-spill K in {1,2,3,4} tiles!
-inline void nvfp4_row_dot2_multi_avx2(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
-                                      const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
-                                      const int8_t* __restrict__ x_even_base,
-                                      const int8_t* __restrict__ x_odd_base,
-                                      const int32_t* __restrict__ x_bias12_base,
-                                      const float* __restrict__ x_scales_base,
-                                      const uint32_t* __restrict__ tok_ids,
+inline void nvfp4_row_dot2_multi_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                      const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                      const int8_t* EXTENSA_RESTRICT x_even_base,
+                                      const int8_t* EXTENSA_RESTRICT x_odd_base,
+                                      const int32_t* EXTENSA_RESTRICT x_bias12_base,
+                                      const float* EXTENSA_RESTRICT x_scales_base,
+                                      const uint32_t* EXTENSA_RESTRICT tok_ids,
                                       uint32_t cnt,
                                       uint32_t num_groups,
-                                      float* __restrict__ out0,
-                                      float* __restrict__ out1) {
+                                      float* EXTENSA_RESTRICT out0,
+                                      float* EXTENSA_RESTRICT out1) {
     uint32_t k = 0;
     while (k + 4u <= cnt) {
         nvfp4_row_dot2_k_avx2<4u>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
@@ -417,14 +418,14 @@ inline void nvfp4_row_dot2_multi_avx2(const uint8_t* __restrict__ w0, const uint
 }
 
 // Fused Gate + Up 8-group 256-bit AVX-VNNI dot (1 token, loads x ONCE for gate + up!)
-inline void nvfp4_gate_up_dot_avx2(const uint8_t* __restrict__ g_data,
-                                   const uint8_t* __restrict__ g_scales,
-                                   const uint8_t* __restrict__ u_data,
-                                   const uint8_t* __restrict__ u_scales,
-                                   const int8_t* __restrict__ x_even,
-                                   const int8_t* __restrict__ x_odd,
-                                   const int32_t* __restrict__ x_bias12,
-                                   const float* __restrict__ x_scales,
+inline void nvfp4_gate_up_dot_avx2(const uint8_t* EXTENSA_RESTRICT g_data,
+                                   const uint8_t* EXTENSA_RESTRICT g_scales,
+                                   const uint8_t* EXTENSA_RESTRICT u_data,
+                                   const uint8_t* EXTENSA_RESTRICT u_scales,
+                                   const int8_t* EXTENSA_RESTRICT x_even,
+                                   const int8_t* EXTENSA_RESTRICT x_odd,
+                                   const int32_t* EXTENSA_RESTRICT x_bias12,
+                                   const float* EXTENSA_RESTRICT x_scales,
                                    uint32_t num_groups,
                                    float& out_g,
                                    float& out_u) {
@@ -435,10 +436,7 @@ inline void nvfp4_gate_up_dot_avx2(const uint8_t* __restrict__ g_data,
 }
 
 void pin_thread_to_cpu(uint32_t cpu_idx) {
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(cpu_idx, &cpuset);
-    (void) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    extensa::compat::pin_thread_to_cpu(cpu_idx);
 }
 
 }  // namespace
@@ -555,6 +553,10 @@ CpuTopologyPlan build_cpu_topology_plan(uint32_t hw,
 CpuTopologyPlan discover_cpu_topology() {
     const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
     std::vector<uint32_t> p_cores, e_cores;
+    std::vector<std::vector<uint32_t>> siblings_by_cpu;
+#ifdef _WIN32
+    extensa::compat::query_windows_cpu_topology(hw, p_cores, e_cores, siblings_by_cpu);
+#else
     parse_cpu_list_file("/sys/devices/cpu_core/cpus", p_cores);
     parse_cpu_list_file("/sys/devices/cpu_atom/cpus", e_cores);
 
@@ -562,11 +564,12 @@ CpuTopologyPlan discover_cpu_topology() {
     for (uint32_t c : p_cores) max_cpu = std::max(max_cpu, c + 1u);
     for (uint32_t c : e_cores) max_cpu = std::max(max_cpu, c + 1u);
 
-    std::vector<std::vector<uint32_t>> siblings_by_cpu(max_cpu);
+    siblings_by_cpu.resize(max_cpu);
     for (uint32_t c = 0; c < max_cpu; ++c) {
         const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list";
         parse_cpu_list_file(path.c_str(), siblings_by_cpu[c]);
     }
+#endif
     return build_cpu_topology_plan(hw, p_cores, e_cores, siblings_by_cpu);
 }
 

@@ -42,7 +42,12 @@ struct TensorInfo {
 
 struct ShardMapping {
     std::string path;
+#ifdef _WIN32
+    void* file_handle{nullptr};
+    void* mapping_handle{nullptr};
+#else
     int fd{-1};
+#endif
     uint64_t file_size{0};
     uint64_t data_base_offset{0};
     const uint8_t* mapped{nullptr};  // Only mapped on demand or when map_data=true

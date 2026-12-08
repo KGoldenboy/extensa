@@ -1088,7 +1088,8 @@ bool check_launch(const char* name, std::string& err) {
 }  // namespace
 
 uint64_t topk_logprobs_scratch_floats(uint32_t rows, uint32_t vocab, uint32_t /*top_k*/) {
-    const uint32_t n_chunks = (vocab + kTopkChunk - 1u) / kTopkChunk;
+    // +1 chunk: topk_logprobs appends one partial for the speculative supplement.
+    const uint32_t n_chunks = (vocab + kTopkChunk - 1u) / kTopkChunk + 1u;
     return static_cast<uint64_t>(rows) * n_chunks * kTopkPartStride;
 }
 

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,14 +96,16 @@ void print_usage() {
         "Usage:\n"
         "  extensa inspect     <model_dir> [--ctx N]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
-        "  extensa load-test   <model_dir> [--ctx N] [--buffered-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--buffered-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
-        "                      [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N]\n"
-        "                      [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off] [--ctx N] [--vram-headroom MiB]\n"
-        "                      [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile] [--json-object | --json-schema PATH]\n"
-        "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N] [--ple-cache-mb N]\n"
-        "  extensa serve       <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
-        "                      [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off]\n"
+        "                      [--ctx N] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--json-object | --json-schema PATH]\n"
+        "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--ple-cache-mb N]\n"
+        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N]\n"
+        "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "\n"
         "  qwen4_moe load-test, generate, dump-logits and serve also take [--expert-store ram|mmap] [--expert-store-path PATH]\n"
@@ -219,7 +222,11 @@ int cmd_inspect_qwen4(const std::string& model_dir, uint32_t ctx_tokens) {
     return 0;
 }
 
-int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool direct_ple,
+int cmd_load_test_qwen4(const std::string& model_dir,
+                        const std::string& lora_dir,
+                        float lora_scale,
+                        uint32_t ctx_tokens,
+                        bool direct_ple,
                         const extensa::ExpertStoreOptions& expert_store) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
@@ -234,6 +241,8 @@ int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool 
 
     Qwen4Weights w;
     w.expert_store = expert_store;
+    w.lora_dir = lora_dir;
+    w.lora_scale = lora_scale;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
@@ -249,6 +258,12 @@ int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool 
     std::printf("\n=== Extensa Phase 1 Real-Model Load Verified ===\n");
     std::printf("  Dense FP8 VRAM:         %.2f / %.2f GiB used (loaded & quantized in %.2fs)\n",
                 gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
+    if (w.lora_loaded) {
+        std::printf("  Merged Dense LoRA:      %s (r=%u, alpha=%.4g, scale=%.4g, merged=%u/%u in %.2fs)\n",
+                    w.lora_dir.c_str(), w.lora_rank, static_cast<double>(w.lora_alpha),
+                    static_cast<double>(w.lora_effective_scale),
+                    w.lora_merged_pairs, w.lora_total_pairs, w.lora_merge_sec);
+    }
     std::printf("  Host NVFP4 Experts:     %.2f GiB (10,240 slots packed in %.2fs, pinned=%s, GPU-mapped=%s)\n",
                 gib(w.pinned_experts.capacity()), w.experts_load_sec,
                 w.pinned_experts.is_file_backed() ? "file-backed (--expert-store mmap)"
@@ -293,6 +308,8 @@ int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool 
 }
 
 int cmd_generate_qwen4(const std::string& model_dir,
+                       const std::string& lora_dir,
+                       float lora_scale,
                        const std::string& dflash_dir,
                        uint32_t spec_window,
                        const std::string& expert_profile,
@@ -387,6 +404,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
     Qwen4Weights w;
     w.expert_store = expert_store;
+    w.lora_dir = lora_dir;
+    w.lora_scale = lora_scale;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
@@ -405,9 +424,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
         err.clear();
     }
     const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs)%s\n",
+    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs)%s%s\n",
                  w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                 warm_loaded, warm_sec, eng.has_drafter() ? " [DFlash2 ON]" : "");
+                 warm_loaded, warm_sec, w.lora_loaded ? " [LoRA ON]" : "",
+                 eng.has_drafter() ? " [DFlash2 ON]" : "");
 
     // Batched prefill prompt tokens (with on-demand GPU vision encoding when --image is given)
     eng.reset_stats();
@@ -586,6 +606,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
 }
 
 int cmd_dump_logits_qwen4(const std::string& model_dir,
+                          const std::string& lora_dir,
+                          float lora_scale,
                           const std::string& prompt,
                           const std::vector<int32_t>& pretokenized_ids,
                           const std::string& out_path,
@@ -615,6 +637,8 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
 
     Qwen4Weights w;
     w.expert_store = expert_store;
+    w.lora_dir = lora_dir;
+    w.lora_scale = lora_scale;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
@@ -647,6 +671,8 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
 }
 
 int cmd_serve_qwen4(const std::string& model_dir,
+                    const std::string& lora_dir,
+                    float lora_scale,
                     const std::string& dflash_dir,
                     uint32_t spec_window,
                     const std::string& expert_profile,
@@ -704,6 +730,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
         auto w = std::make_unique<Qwen4Weights>();
         w->expert_store = expert_store;
+        w->lora_dir = lora_dir;
+        w->lora_scale = lora_scale;
         if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
             drafter.reset();
             return nullptr;
@@ -722,9 +750,10 @@ int cmd_serve_qwen4(const std::string& model_dir,
         std::string wwarn;
         (void) eng->load_warm_profile(warm_path, wwarn, &warm_loaded);
         const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
-        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs)%s\n",
+        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs)%s%s\n",
                      w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                     warm_loaded, warm_sec, eng->has_drafter() ? " [DFlash2 ON]" : "");
+                     warm_loaded, warm_sec, w->lora_loaded ? " [LoRA ON]" : "",
+                     eng->has_drafter() ? " [DFlash2 ON]" : "");
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
@@ -1244,6 +1273,8 @@ int main(int argc, char** argv) {
     std::string prompt_ids_file;
     std::vector<std::string> image_paths;
     std::string out_path;
+    std::string lora_dir;
+    float lora_scale = 1.0f;
     std::string dflash_dir;
     uint32_t spec_window = 8;
     std::string expert_profile;
@@ -1278,6 +1309,14 @@ int main(int argc, char** argv) {
             image_paths.push_back(argv[++i]);
         } else if (a == "--out" && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (a == "--lora" && i + 1 < argc) {
+            lora_dir = argv[++i];
+        } else if (a == "--lora-scale" && i + 1 < argc) {
+            lora_scale = std::stof(argv[++i]);
+            if (!std::isfinite(lora_scale)) {
+                std::fprintf(stderr, "invalid --lora-scale (must be finite)\n");
+                return 2;
+            }
         } else if (a == "--dflash" && i + 1 < argc) {
             dflash_dir = argv[++i];
         } else if (a == "--spec-window" && i + 1 < argc) {
@@ -1370,6 +1409,8 @@ int main(int argc, char** argv) {
     }
 
 #ifndef EXTENSA_MODEL_QWEN4_MOE
+    (void) lora_dir;
+    (void) lora_scale;
     (void) dflash_dir;
     (void) spec_window;
     (void) expert_profile;
@@ -1407,15 +1448,15 @@ int main(int argc, char** argv) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens);
-        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, ctx_tokens, direct_ple, expert_store);
+        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, direct_ple, expert_store);
         if (cmd == "generate") {
             if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
                 return 2;
             }
-            return cmd_generate_qwen4(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids,
-                                      image_paths, effort, ctx_tokens, max_tokens, temperature, top_p, top_k,
-                                      rep_penalty, seed, direct_ple, raw_prompt, profile, vram_headroom_mib,
+            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, prompt,
+                                      pretokenized_ids, image_paths, effort, ctx_tokens, max_tokens, temperature, top_p,
+                                      top_k, rep_penalty, seed, direct_ple, raw_prompt, profile, vram_headroom_mib,
                                       ple_cache_mb, json_object_mode, json_schema_file, expert_store);
         }
         if (cmd == "dump-logits") {
@@ -1423,14 +1464,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
                 return 2;
             }
-            return cmd_dump_logits_qwen4(model_dir, prompt, pretokenized_ids, out_path, ctx_tokens, direct_ple, ple_cache_mb,
-                                         expert_store);
+            return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, prompt, pretokenized_ids, out_path,
+                                         ctx_tokens, direct_ple, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_qwen4(model_dir, dflash_dir, spec_window, expert_profile, host, port, eff_name, api_key_file,
-                                   idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens, direct_ple,
-                                   vram_headroom_mib, ple_cache_mb, expert_store);
+            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, host, port,
+                                   eff_name, api_key_file, idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens,
+                                   direct_ple, vram_headroom_mib, ple_cache_mb, expert_store);
         }
 #else
         std::fprintf(stderr,
@@ -1440,6 +1481,10 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     } else if (arch == ModelArch::Inkling2Mini) {
+        if (cmd != "inspect" && !lora_dir.empty()) {
+            std::fprintf(stderr, "error: --lora is only implemented for qwen4_moe checkpoints\n");
+            return 2;
+        }
         if (cmd != "inspect" && expert_store.mode == extensa::ExpertStoreMode::Mmap) {
             std::fprintf(stderr, "error: --expert-store mmap is only implemented for qwen4_moe checkpoints\n");
             return 2;

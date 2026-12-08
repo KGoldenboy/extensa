@@ -120,6 +120,18 @@ struct Qwen4Weights {
     std::string expert_store_path;     // resolved store file (Mmap mode)
     bool expert_store_built{false};    // true when this load() had to build the store
 
+    // Set before load(): optional PEFT LoRA adapter directory merged on GPU into dense BF16 weights before quantization.
+    std::string lora_dir;
+    float lora_scale{1.0f};
+    bool lora_loaded{false};
+    uint32_t lora_rank{0};
+    float lora_alpha{0.0f};
+    float lora_effective_scale{0.0f};
+    uint32_t lora_merged_pairs{0};
+    uint32_t lora_total_pairs{0};
+    double lora_merge_sec{0.0};
+    std::string lora_base_model;
+
     bool load(const std::string& model_dir,
               const DeviceInfo& dev,
               uint32_t ctx_tokens,

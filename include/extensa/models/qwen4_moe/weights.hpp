@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/expert_store.hpp"
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
@@ -114,6 +115,11 @@ struct Qwen4Weights {
     double dense_load_sec{0.0};
     double experts_load_sec{0.0};
 
+    // Set before load(): ExpertStoreMode::Mmap maps experts from a derived cache file instead of host RAM.
+    ExpertStoreOptions expert_store;
+    std::string expert_store_path;     // resolved store file (Mmap mode)
+    bool expert_store_built{false};    // true when this load() had to build the store
+
     bool load(const std::string& model_dir,
               const DeviceInfo& dev,
               uint32_t ctx_tokens,
@@ -127,6 +133,13 @@ struct Qwen4Weights {
     bool allocate_expert_cache(uint32_t ctx_tokens,
                                uint64_t headroom_bytes,
                                std::string& err);
+
+    bool pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err);
+    bool map_expert_store(const std::string& model_dir, const SafeTensorsArchive& ar, std::string& err);
 };
+
+// Expert store spec for this model: slot geometry plus the 12 source ranges of each of the 10,240 experts
+// (the same copy list the in-RAM packer uses).
+bool build_expert_store_spec(const SafeTensorsArchive& ar, ExpertStoreSpec& spec, std::string& err);
 
 }  // namespace extensa::models::qwen4_moe

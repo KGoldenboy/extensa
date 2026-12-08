@@ -53,6 +53,13 @@ private:
     uint64_t used_{0};
 };
 
+// madvise() hint for a file-backed PinnedArena (MADV_NORMAL / MADV_RANDOM / MADV_SEQUENTIAL).
+enum class MapAdvice : uint8_t {
+    Normal = 0,
+    Random = 1,
+    Sequential = 2,
+};
+
 // Host RAM arena for offloaded experts:
 // Uses GPU-mapped page-locked RAM when MemAvailable comfortably exceeds capacity + headroom,
 // and gracefully falls back to 4 KiB-aligned pageable RAM (never OOM-killing desktop apps).
@@ -65,6 +72,14 @@ public:
     PinnedArena& operator=(const PinnedArena&) = delete;
 
     bool init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes = (2ull << 30));
+    // Opt-in `--expert-store mmap`: read-only MAP_SHARED view of `capacity_bytes` at page-aligned `file_offset`
+    // in a prebuilt expert store file. Never pinned or GPU-mapped: the page cache backs it instead of RAM + swap.
+    // `advice` applies to the whole mapping. POSIX only: returns false with `err` set on Windows.
+    bool init_file_backed(const std::string& path, uint64_t file_offset, uint64_t capacity_bytes, MapAdvice advice,
+                          std::string& err);
+    // File-backed only (no-op otherwise): start async readahead of [offset, offset + bytes) with MADV_WILLNEED,
+    // for one-shot bulk reads such as warm-cache hydration.
+    void advise_willneed(uint64_t offset, uint64_t bytes) const;
     void release();
 
     uint8_t* host_base() const { return host_base_; }
@@ -72,6 +87,7 @@ public:
     uint64_t capacity() const { return capacity_; }
     bool is_pinned() const { return pinned_; }
     bool is_thp_registered() const { return registered_; }
+    bool is_file_backed() const { return file_backed_; }
 
 private:
     uint8_t* host_base_{nullptr};
@@ -79,6 +95,7 @@ private:
     uint64_t capacity_{0};
     bool pinned_{false};
     bool registered_{false};
+    bool file_backed_{false};
 };
 
 struct HostMemInfo {

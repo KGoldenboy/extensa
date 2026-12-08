@@ -48,6 +48,24 @@ void compute_ple_row_ids(int32_t tok,
     }
 }
 
+PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb) {
+    const uint32_t clamped = std::clamp(requested_mb, PleCacheLayout::kMinMb, PleCacheLayout::kMaxMb);
+    uint32_t pow2_mb = 1u;
+    while ((pow2_mb << 1) <= clamped) pow2_mb <<= 1;
+
+    constexpr uint32_t kRowsPerMib = (1024u * 1024u) / Qwen4A3BShape::kPleRowDim;
+    const uint32_t entries = pow2_mb * kRowsPerMib;
+    uint32_t log2_entries = 0u;
+    for (uint32_t v = entries; v > 1u; v >>= 1) ++log2_entries;
+
+    PleCacheLayout layout;
+    layout.cache_mb = pow2_mb;
+    layout.entries = entries;
+    layout.mask = entries - 1u;
+    layout.hash_shift = 64u - log2_entries;
+    return layout;
+}
+
 Qwen4Engine::~Qwen4Engine() { release(); }
 
 void Qwen4Engine::release() {
@@ -104,7 +122,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                        uint32_t max_ctx,
                        std::string& err,
                        DFlash2Drafter* drafter,
-                       uint64_t vram_headroom_mib) {
+                       uint64_t vram_headroom_mib,
+                       uint32_t ple_cache_mb) {
     using S = Qwen4A3BShape;
     release();
     w_ = weights;
@@ -127,10 +146,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         if (!cuda_event_create(ps.ev_done, err)) return false;
         ps.active = false;
     }
-    uint32_t cpu_threads = 14u;
+    const uint32_t hw_threads = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    uint32_t cpu_threads = 0u;  // 0 = auto physical-core default via discover_cpu_topology()
     if (const char* env_t = std::getenv("EXTENSA_CPU_THREADS")) {
         const int v = std::atoi(env_t);
-        if (v >= 1 && v <= 16) cpu_threads = static_cast<uint32_t>(v);
+        if (v >= 1) {
+            cpu_threads = std::clamp(static_cast<uint32_t>(v), 1u, hw_threads);
+        }
     }
     cpu_pool_.init(cpu_threads);
 
@@ -474,9 +496,21 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
 
-    // 6. Initialize direct-mapped in-RAM PLE row cache (8 MiB)
-    ple_cache_tags_.assign(kPleCacheEntries, UINT64_MAX);
-    ple_cache_data_.resize(static_cast<size_t>(kPleCacheEntries) * S::kPleRowDim);
+    // 6. Initialize direct-mapped in-RAM PLE row cache (default 8 MiB, configurable 1..256 MiB power-of-2)
+    uint32_t req_ple_mb = ple_cache_mb;
+    if (req_ple_mb == 0u) {
+        req_ple_mb = PleCacheLayout::kDefaultMb;
+        if (const char* env_ple = std::getenv("EXTENSA_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(env_ple, &end, 10);
+            if (end != env_ple && *end == '\0' && v >= 1ul) {
+                req_ple_mb = static_cast<uint32_t>(std::min<unsigned long>(v, PleCacheLayout::kMaxMb));
+            }
+        }
+    }
+    ple_cache_layout_ = compute_ple_cache_layout(req_ple_mb);
+    ple_cache_tags_.assign(ple_cache_layout_.entries, UINT64_MAX);
+    ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
 
     return reset(err);
 }
@@ -1348,7 +1382,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
 
     for (uint32_t i = 0; i < total; ++i) {
         const uint64_t gid = row_ids[i];
-        const uint32_t idx = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & (kPleCacheEntries - 1u);
+        const uint32_t idx = ple_cache_layout_.index(gid);
         if (ple_cache_tags_[idx] == gid) {
             std::memcpy(dst_fp8 + static_cast<size_t>(i) * S::kPleRowDim,
                         ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim,
@@ -1392,7 +1426,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
             const uint8_t* src = tmp.data() + u_idx * S::kPleRowDim;
             std::memcpy(dst_fp8 + static_cast<size_t>(dst_idx) * S::kPleRowDim, src, S::kPleRowDim);
             if (i == 0 || sorted_misses[i - 1].first != gid) {
-                const uint32_t idx = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & (kPleCacheEntries - 1u);
+                const uint32_t idx = ple_cache_layout_.index(gid);
                 ple_cache_tags_[idx] = gid;
                 std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
             }
@@ -1411,7 +1445,7 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
 
     for (uint32_t h = 0; h < S::kPleNumHeads; ++h) {
         const uint64_t gid = row_ids[h];
-        const uint32_t idx = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & (kPleCacheEntries - 1u);
+        const uint32_t idx = ple_cache_layout_.index(gid);
         if (ple_cache_tags_[idx] == gid) {
             std::memcpy(dst_2048 + h * S::kPleRowDim, ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim,
                         S::kPleRowDim);
@@ -1435,7 +1469,7 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
             const uint32_t h = miss_heads[i];
             const uint8_t* src = tmp + i * S::kPleRowDim;
             std::memcpy(dst_2048 + h * S::kPleRowDim, src, S::kPleRowDim);
-            const uint32_t idx = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & (kPleCacheEntries - 1u);
+            const uint32_t idx = ple_cache_layout_.index(gid);
             ple_cache_tags_[idx] = gid;
             std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
         }

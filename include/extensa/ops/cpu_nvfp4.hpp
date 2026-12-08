@@ -4,10 +4,35 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 namespace extensa::ops {
+
+struct CpuTopologyPlan {
+    std::vector<uint32_t> physical_cpus;  // Preferred physical fast cores (hybrid P+E or non-hybrid 1-per-core)
+    std::vector<uint32_t> all_cpus;       // physical_cpus followed by remaining logical CPUs (for explicit overrides)
+    uint32_t default_threads{1};
+};
+
+// Parse a Linux sysfs CPU list string (e.g. "0-5", "0,8", "0,2-5,8\n") into logical CPU IDs.
+std::vector<uint32_t> parse_cpu_list_string(const std::string& text);
+
+// Select one logical CPU per physical core from `candidates`, preserving candidate order
+// (so P-cores remain ahead of E-cores on Intel hybrid CPUs). `siblings_by_cpu[c]` holds the
+// parsed thread_siblings_list for logical CPU `c` (empty/out-of-range treats `c` as its own core).
+std::vector<uint32_t> select_one_per_physical_core(const std::vector<uint32_t>& candidates,
+                                                   const std::vector<std::vector<uint32_t>>& siblings_by_cpu);
+
+// Build worker pinning order and default thread count from CPU topology inputs.
+CpuTopologyPlan build_cpu_topology_plan(uint32_t hw,
+                                        const std::vector<uint32_t>& p_cores,
+                                        const std::vector<uint32_t>& e_cores,
+                                        const std::vector<std::vector<uint32_t>>& siblings_by_cpu);
+
+// Discover live host CPU topology via Linux sysfs.
+CpuTopologyPlan discover_cpu_topology();
 
 struct CpuStageProfile {
     uint64_t calls{0};
@@ -28,7 +53,8 @@ public:
     CpuNvfp4Pool(const CpuNvfp4Pool&) = delete;
     CpuNvfp4Pool& operator=(const CpuNvfp4Pool&) = delete;
 
-    void init(uint32_t num_threads = 12);
+    // num_threads == 0 selects the discovered physical-core default (hybrid P+E or non-hybrid 1-per-core).
+    void init(uint32_t num_threads = 0);
     void shutdown();
 
     // Compute weighted sum of `num_experts` NVFP4 experts on CPU:

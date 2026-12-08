@@ -152,6 +152,7 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 | `--spec-window <N>` | `8` | Maximum DFlash2 speculative verification window (SAM `match_len >= 8` widens up to `V=16`) |
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged INT8 KV + host spill up to `128K+`) |
 | `--vram-headroom <MiB>` | `64` | Free VRAM headroom reserved for desktop/compositor before sizing the expert cache |
+| `--ple-cache-mb <N>` | `8` | Direct-mapped in-RAM PLE row cache size in MiB (`1–256`, rounded down to a power of 2) |
 | `--effort <level>` | `low` | Qwen4 reasoning effort: `off` \| `low` \| `high` \| `xhigh` |
 | `--temp <F>` / `--top-p <F>` / `--top-k <N>` | `0.0` (`0.7` in `serve`) / `0.95` / `40` | Sampling parameters (`0.0` = exact greedy) |
 | `--rep-penalty <F>` / `--seed <N>` | `1.0` / `42` | On-GPU raw-logit repetition penalty & deterministic Philox4x32-10 RNG seed (`generate`; random per request in `serve` when omitted) |
@@ -167,7 +168,9 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 | `--raw` / `--profile` | off | Skip chat template framing / print per-component & 40-layer GPU/CPU join latency buckets (`generate`) |
 
 ### Environment Overrides
-- `EXTENSA_CPU_THREADS` — Override hybrid P+E AVX2/AVX-VNNI CPU MoE worker thread count (default: auto sysfs P+E topology excluding LP-E, up to 14)
+- `EXTENSA_CPU_THREADS` — Override AVX2/AVX-VNNI CPU MoE worker thread count (default: auto physical-core discovery — hybrid Intel P+E excluding LP-E, or 1 thread per physical core on non-hybrid SMT CPUs via sysfs `thread_siblings_list`, capped at 16; explicit override allowed up to `hardware_concurrency`)
+- `EXTENSA_IOURING_TIMEOUT_MS` — Override `io_uring` CQE wait timeout in milliseconds before falling back to `pread()` (default `10000` ms)
+- `EXTENSA_PLE_CACHE_MB` — Override default in-RAM PLE row cache size in MiB (`1–256`, rounded down to a power of 2; overridden by `--ple-cache-mb`)
 - `EXTENSA_VRAM_HEADROOM_MIB` — Override `--vram-headroom` (`16–1024` MiB, default `64`)
 - `EXTENSA_VRAM_KV_PAGES` — Override maximum resident hot VRAM KV page count before spilling cold pages to pinned RAM
 - `EXTENSA_MAX_VRAM_SLOTS` — Cap allocated VRAM expert cache slots (useful for simulating smaller GPUs)
@@ -197,7 +200,7 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 
 ```text
 extensa/
-├── configure.py                 # Generates build.ninja (--models, --cuda-arch, --cuda-path, --portable, --debug)
+├── configure.py                 # Generates build.ninja (--models, --cuda-arch, --cuda-path, --portable, --lto, --debug)
 ├── include/extensa/ & src/
 │   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, 2 MiB THP/VRAM arenas, Radix Prefix Cache, io_uring PLE
 │   ├── ops/                     # sm_120a/89/86 Q6_32/FP8/NVFP4 CUDA kernels, Philox RNG, AVX-VNNI CPU MoE & Vulkan iGPU shaders

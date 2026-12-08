@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--cuda-arch", default=None, help="CUDA SM architecture: 86 (RTX 30xx), 89 (RTX 40xx), 120a (RTX 50xx), 121a (default: auto)")
     ap.add_argument("--cuda-path", default=detect_cuda_path(), help="CUDA toolkit root")
     ap.add_argument("--portable", action="store_true", help="Build portable x86_64 AVX2 binary (no -march=native/-mavxvnni)")
+    ap.add_argument("--lto", action="store_true", help="Enable GCC link-time optimization (-flto=auto) for C++ translation units")
     ap.add_argument("--debug", action="store_true", help="Build with debug symbols (-O1 -g)")
     args = ap.parse_args()
     if args.cuda_arch is None:
@@ -124,6 +125,8 @@ def main():
 
     opt_cxx = "-O1 -g -mavx2 -mfma -mf16c" if args.debug else detect_cpu_flags(portable=args.portable)
     opt_cu = "-O1 -g" if args.debug else "-O3 --use_fast_math"
+    lto_cxx = " -flto=auto" if (args.lto and not args.debug) else ""
+    lto_ld = f"-flto=auto {opt_cxx} " if (args.lto and not args.debug) else ""
     def_flags = " ".join(f"-D{d}" for d in defines)
 
     cuda_inc = f"{args.cuda_path}/include"
@@ -137,9 +140,9 @@ def main():
         "",
         "cxx = g++",
         f"nvcc = {nvcc}",
-        f"cxxflags = -std=c++20 {opt_cxx} -Wall -Wextra -Wno-unused-parameter -fno-rtti -Iinclude -I{cuda_inc} {def_flags}",
+        f"cxxflags = -std=c++20 {opt_cxx}{lto_cxx} -Wall -Wextra -Wno-unused-parameter -fno-rtti -Iinclude -I{cuda_inc} {def_flags}",
         f"nvccflags = -std=c++20 {opt_cu} -gencode {gencode} --expt-relaxed-constexpr -Iinclude -I{cuda_inc} {def_flags}",
-        f"ldflags = -L{cuda_lib} -Wl,-rpath,{cuda_lib} -lcudart -lcublas -luring -lpcre2-8 -lpthread -ldl -lm",
+        f"ldflags = {lto_ld}-L{cuda_lib} -Wl,-rpath,{cuda_lib} -lcudart -lcublas -luring -lpcre2-8 -lpthread -ldl -lm",
         "",
         "rule cxx",
         "  depfile = $out.d",
@@ -182,7 +185,7 @@ def main():
 
     with open("build.ninja", "w") as f:
         f.write("\n".join(lines))
-    print(f"Configured build.ninja: models={models}, cuda={args.cuda_path}, arch=sm_{args.cuda_arch}, cxx='{opt_cxx}'")
+    print(f"Configured build.ninja: models={models}, cuda={args.cuda_path}, arch=sm_{args.cuda_arch}, cxx='{opt_cxx}', lto={bool(lto_cxx)}")
 
 
 if __name__ == "__main__":

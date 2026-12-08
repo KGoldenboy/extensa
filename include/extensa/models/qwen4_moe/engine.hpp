@@ -97,6 +97,24 @@ void compute_ple_row_ids(int32_t tok,
                          const PleTableStore& ple,
                          uint64_t out_rows[Qwen4A3BShape::kPleNumHeads]);
 
+struct PleCacheLayout {
+    static constexpr uint32_t kDefaultMb = 8u;
+    static constexpr uint32_t kMinMb = 1u;
+    static constexpr uint32_t kMaxMb = 256u;
+
+    uint32_t cache_mb{kDefaultMb};
+    uint32_t entries{65536u};
+    uint32_t mask{65535u};
+    uint32_t hash_shift{48u};
+
+    uint32_t index(uint64_t gid) const {
+        return static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> hash_shift) & mask;
+    }
+};
+
+// Compute power-of-2 PLE row cache layout from requested MiB (clamped to [1, 256], rounded down to power of 2).
+PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb);
+
 class Qwen4Engine {
 public:
     Qwen4Engine() = default;
@@ -113,7 +131,8 @@ public:
               uint32_t max_ctx,
               std::string& err,
               DFlash2Drafter* drafter = nullptr,
-              uint64_t vram_headroom_mib = 64);
+              uint64_t vram_headroom_mib = 64,
+              uint32_t ple_cache_mb = 0);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -176,6 +195,8 @@ public:
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
+    uint32_t ple_cache_entries() const { return ple_cache_layout_.entries; }
+    uint32_t ple_cache_mb() const { return ple_cache_layout_.cache_mb; }
     RadixCacheStats radix_cache_stats() const { return radix_cache_.stats(); }
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
@@ -524,8 +545,8 @@ private:
     bool drain_round_promotions(bool blocking, std::string& err);
     bool flush_round_promotions(std::string& err);
 
-    // Direct-mapped in-RAM PLE row cache (65,536 rows x 128 B = 8 MiB)
-    static constexpr uint32_t kPleCacheEntries = 65536;
+    // Direct-mapped in-RAM PLE row cache (default 8 MiB = 65,536 rows x 128 B, runtime power-of-2 1..256 MiB)
+    PleCacheLayout ple_cache_layout_{};
     std::vector<uint64_t> ple_cache_tags_;
     std::vector<uint8_t> ple_cache_data_;
 

@@ -159,7 +159,14 @@ void test_real_qwen4_metadata_and_tokenizer() {
     extensa::IoReadReq req{0, sub.file_offset, 128, uring_row};
     EXTENSA_ASSERT_MSG(io.read_batch(&req, 1, err), err.c_str());
     EXTENSA_ASSERT_MSG(std::memcmp(ref_row, uring_row, 128) == 0, "io_uring O_DIRECT bytes != pread");
-    std::printf("[PASS] safetensors_11_shards + io_uring_o_direct_parity (O_DIRECT=%s)\n",
+    // Also verify O_DIRECT pread() fallback parity on the real NVMe shard
+    uint8_t fallback_row[128]{};
+    io.set_timeout_ms(0);
+    extensa::IoReadReq fb_req{0, sub.file_offset, 128, fallback_row};
+    EXTENSA_ASSERT_MSG(io.read_batch(&fb_req, 1, err), err.c_str());
+    EXTENSA_ASSERT(io.used_pread_fallback());
+    EXTENSA_ASSERT_MSG(std::memcmp(ref_row, fallback_row, 128) == 0, "io_uring O_DIRECT pread fallback bytes != pread");
+    std::printf("[PASS] safetensors_11_shards + io_uring_o_direct_parity (O_DIRECT=%s, fallback=OK)\n",
                 io.direct_io() ? "ON" : "OFF");
 }
 
@@ -4446,6 +4453,295 @@ void test_http_transport_helpers() {
     std::printf("[PASS] http_transport_helpers (chunked, auth Bearer+x-api-key, 100-continue, 413, disconnect, stop_filter)\n");
 }
 
+void test_p1_cpu_topology_physical_cores() {
+    using namespace extensa::ops;
+
+    // 1. CPU list string parsing
+    {
+        EXTENSA_ASSERT(parse_cpu_list_string("").empty());
+        EXTENSA_ASSERT((parse_cpu_list_string("0") == std::vector<uint32_t>{0}));
+        EXTENSA_ASSERT((parse_cpu_list_string("0,8\n") == std::vector<uint32_t>{0, 8}));
+        EXTENSA_ASSERT((parse_cpu_list_string("0-5") == std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+        EXTENSA_ASSERT((parse_cpu_list_string("0, 2-4, 7-8\r\n") == std::vector<uint32_t>{0, 2, 3, 4, 7, 8}));
+    }
+
+    // 2. Non-hybrid 8C/16T AMD Ryzen 5700G (sibling pairs (0,8)..(7,15))
+    {
+        std::vector<std::vector<uint32_t>> sibs(16);
+        for (uint32_t c = 0; c < 8; ++c) {
+            sibs[c] = {c, c + 8};
+            sibs[c + 8] = {c, c + 8};
+        }
+        const auto plan = build_cpu_topology_plan(16, {}, {}, sibs);
+        EXTENSA_ASSERT((plan.physical_cpus == std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+        EXTENSA_ASSERT(plan.default_threads == 8u);
+        EXTENSA_ASSERT(plan.all_cpus.size() == 16u);
+        for (uint32_t i = 0; i < 8; ++i) EXTENSA_ASSERT(plan.all_cpus[i] == i);
+    }
+
+    // 3. Non-hybrid 8C/16T interleaved SMT (sibling pairs (0,1), (2,3), ..., (14,15))
+    {
+        std::vector<std::vector<uint32_t>> sibs(16);
+        for (uint32_t c = 0; c < 16; c += 2) {
+            sibs[c] = {c, c + 1};
+            sibs[c + 1] = {c, c + 1};
+        }
+        const auto plan = build_cpu_topology_plan(16, {}, {}, sibs);
+        EXTENSA_ASSERT((plan.physical_cpus == std::vector<uint32_t>{0, 2, 4, 6, 8, 10, 12, 14}));
+        EXTENSA_ASSERT(plan.default_threads == 8u);
+        EXTENSA_ASSERT(plan.all_cpus.size() == 16u);
+    }
+
+    // 4. Non-hybrid 6C/12T Intel i5-10500H (sibling pairs (0,6)..(5,11))
+    {
+        std::vector<std::vector<uint32_t>> sibs(12);
+        for (uint32_t c = 0; c < 6; ++c) {
+            sibs[c] = {c, c + 6};
+            sibs[c + 6] = {c, c + 6};
+        }
+        const auto plan = build_cpu_topology_plan(12, {}, {}, sibs);
+        EXTENSA_ASSERT((plan.physical_cpus == std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+        EXTENSA_ASSERT(plan.default_threads == 6u);
+        EXTENSA_ASSERT(plan.all_cpus.size() == 12u);
+    }
+
+    // 5. Intel hybrid Core Ultra 7 255H (6P + 8E + 2 LP-E, no HT)
+    {
+        const auto p = parse_cpu_list_string("0-5");
+        const auto e = parse_cpu_list_string("6-13");
+        std::vector<std::vector<uint32_t>> sibs(16);
+        for (uint32_t c = 0; c < 16; ++c) sibs[c] = {c};
+        const auto plan = build_cpu_topology_plan(16, p, e, sibs);
+        EXTENSA_ASSERT(plan.physical_cpus.size() == 14u);
+        EXTENSA_ASSERT(plan.default_threads == 14u);
+        EXTENSA_ASSERT(plan.all_cpus.size() == 16u);
+        // LP-E cores 14, 15 must appear last (outside physical_cpus)
+        EXTENSA_ASSERT(plan.all_cpus[14] == 14u && plan.all_cpus[15] == 15u);
+    }
+
+    // 6. Intel hybrid with HT P-cores (8P/16T + 16E = 24 physical, hw=32)
+    {
+        const auto p = parse_cpu_list_string("0-15");
+        const auto e = parse_cpu_list_string("16-31");
+        std::vector<std::vector<uint32_t>> sibs(32);
+        for (uint32_t c = 0; c < 16; c += 2) {
+            sibs[c] = {c, c + 1};
+            sibs[c + 1] = {c, c + 1};
+        }
+        for (uint32_t c = 16; c < 32; ++c) sibs[c] = {c};
+        const auto plan = build_cpu_topology_plan(32, p, e, sibs);
+        EXTENSA_ASSERT(plan.physical_cpus.size() == 24u);
+        EXTENSA_ASSERT(plan.physical_cpus[0] == 0u && plan.physical_cpus[1] == 2u && plan.physical_cpus[7] == 14u);
+        EXTENSA_ASSERT(plan.physical_cpus[8] == 16u);
+        EXTENSA_ASSERT(plan.default_threads == 16u);  // capped sanely at 16
+        EXTENSA_ASSERT(plan.all_cpus.size() == 32u);
+    }
+
+    // 7. Non-SMT non-hybrid 8C/8T leaves 1 core OS/CUDA headroom
+    {
+        std::vector<std::vector<uint32_t>> sibs(8);
+        for (uint32_t c = 0; c < 8; ++c) sibs[c] = {c};
+        const auto plan = build_cpu_topology_plan(8, {}, {}, sibs);
+        EXTENSA_ASSERT(plan.physical_cpus.size() == 8u);
+        EXTENSA_ASSERT(plan.default_threads == 7u);
+    }
+
+    // 8. Live host discovery & CpuNvfp4Pool default vs explicit override
+    {
+        const auto live = discover_cpu_topology();
+        EXTENSA_ASSERT(live.default_threads >= 1u && live.default_threads <= live.all_cpus.size());
+        CpuNvfp4Pool pool;
+        pool.init(0);
+        EXTENSA_ASSERT(pool.num_threads() == live.default_threads);
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        pool.init(hw);
+        EXTENSA_ASSERT(pool.num_threads() == hw);
+        pool.shutdown();
+    }
+
+    std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, headroom, override)\n");
+}
+
+void test_p1_iouring_timeout_and_pread_fallback() {
+    using namespace extensa;
+
+    const std::string tmp_path = "/tmp/extensa-test-iouring-fallback-" + std::to_string(::getpid()) + ".bin";
+    constexpr size_t kFileBytes = 65536u;
+    std::vector<uint8_t> ref(kFileBytes);
+    for (size_t i = 0; i < kFileBytes; ++i) {
+        ref[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 5));
+    }
+    {
+        FILE* f = std::fopen(tmp_path.c_str(), "wb");
+        EXTENSA_ASSERT(f != nullptr);
+        EXTENSA_ASSERT(std::fwrite(ref.data(), 1, ref.size(), f) == ref.size());
+        std::fclose(f);
+    }
+
+    const char* prev_env = std::getenv("EXTENSA_IOURING_TIMEOUT_MS");
+    const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+    const bool had_env = (prev_env != nullptr);
+    auto restore_env = [&]() {
+        if (had_env) {
+            ::setenv("EXTENSA_IOURING_TIMEOUT_MS", saved_env.c_str(), 1);
+        } else {
+            ::unsetenv("EXTENSA_IOURING_TIMEOUT_MS");
+        }
+    };
+
+    auto build_requests = [&](std::vector<IoReadReq>& reqs, std::vector<std::vector<uint8_t>>& bufs) {
+        // 24 spans (> queue_depth=16) mixing aligned, unaligned, and 4 KiB-boundary-crossing reads
+        const std::pair<uint64_t, uint32_t> spans[] = {
+            {0, 128},      {13, 128},     {4090, 128},   {4096, 256},
+            {8191, 512},   {12000, 128},  {16384, 4096}, {20479, 128},
+            {24576, 64},   {28670, 1024}, {32768, 128},  {36000, 777},
+            {40950, 200},  {45056, 128},  {49152, 5000}, {55000, 128},
+            {57344, 256},  {60000, 128},  {61430, 300},  {62000, 128},
+            {63000, 128},  {64000, 512},  {65000, 400},  {65408, 128},
+        };
+        reqs.clear();
+        bufs.clear();
+        bufs.resize(std::size(spans));
+        for (size_t i = 0; i < std::size(spans); ++i) {
+            bufs[i].assign(spans[i].second, 0xA5u);
+            reqs.push_back(IoReadReq{0u, spans[i].first, spans[i].second, bufs[i].data()});
+        }
+    };
+    auto verify_buffers = [&](const std::vector<IoReadReq>& reqs, const std::vector<std::vector<uint8_t>>& bufs) {
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            EXTENSA_ASSERT(std::memcmp(bufs[i].data(), ref.data() + reqs[i].file_offset, reqs[i].nbytes) == 0);
+        }
+    };
+
+    std::string err;
+
+    // A. Happy path with configured env timeout
+    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "5000", 1);
+    {
+        IoUringStore io;
+        EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
+        EXTENSA_ASSERT(io.timeout_ms() == 5000u);
+        std::vector<IoReadReq> reqs;
+        std::vector<std::vector<uint8_t>> bufs;
+        build_requests(reqs, bufs);
+        EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        EXTENSA_ASSERT(!io.used_pread_fallback() && io.pread_fallback_events() == 0u);
+        verify_buffers(reqs, bufs);
+    }
+
+    // B. Timeout -> pread() fallback (buffered) + subsequent calls stay on pread()
+    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "0", 1);
+    {
+        IoUringStore io;
+        EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
+        EXTENSA_ASSERT(io.timeout_ms() == 0u);
+        std::vector<IoReadReq> reqs;
+        std::vector<std::vector<uint8_t>> bufs;
+        build_requests(reqs, bufs);
+        EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
+        verify_buffers(reqs, bufs);
+
+        // Second call uses pread() directly with byte-exact parity
+        build_requests(reqs, bufs);
+        EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
+        verify_buffers(reqs, bufs);
+    }
+
+    // C. Timeout -> pread() fallback (O_DIRECT if supported by /tmp, else buffered)
+    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "0", 1);
+    {
+        IoUringStore io;
+        EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/true, err), err.c_str());
+        std::vector<IoReadReq> reqs;
+        std::vector<std::vector<uint8_t>> bufs;
+        build_requests(reqs, bufs);
+        EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
+        verify_buffers(reqs, bufs);
+    }
+
+    // D. Genuine stalled kernel CQE on an empty pipe times out in ~50 ms instead of hanging forever
+    ::setenv("EXTENSA_IOURING_TIMEOUT_MS", "50", 1);
+    {
+        int pfd[2] = {-1, -1};
+        EXTENSA_ASSERT(::pipe(pfd) == 0);
+        const std::string fd_path = "/proc/self/fd/" + std::to_string(pfd[0]);
+        IoUringStore io;
+        if (io.init({fd_path}, 16, /*use_direct_io=*/false, err)) {
+            uint8_t dst[16]{};
+            IoReadReq req{0u, 0u, 16u, dst};
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = io.read_batch(&req, 1, err);
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            EXTENSA_ASSERT(!ok);  // pipe pread returns ESPIPE after timeout
+            EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
+            EXTENSA_ASSERT(elapsed_ms >= 30.0 && elapsed_ms < 2000.0);
+        }
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+    }
+
+    restore_env();
+    std::filesystem::remove(tmp_path);
+    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe)\n");
+}
+
+void test_p1_ple_cache_layout() {
+    using namespace extensa::models::qwen4_moe;
+
+    // Clamping and power-of-2 floor rounding across [0 .. 1024] MiB
+    struct Case {
+        uint32_t req_mb;
+        uint32_t exp_mb;
+        uint32_t exp_entries;
+        uint32_t exp_shift;
+    };
+    const Case cases[] = {
+        {0, 1, 8192, 51},
+        {1, 1, 8192, 51},
+        {2, 2, 16384, 50},
+        {3, 2, 16384, 50},
+        {7, 4, 32768, 49},
+        {8, 8, 65536, 48},
+        {12, 8, 65536, 48},
+        {16, 16, 131072, 47},
+        {48, 32, 262144, 46},
+        {64, 64, 524288, 45},
+        {200, 128, 1048576, 44},
+        {256, 256, 2097152, 43},
+        {1024, 256, 2097152, 43},
+    };
+    for (const auto& c : cases) {
+        const PleCacheLayout lay = compute_ple_cache_layout(c.req_mb);
+        EXTENSA_ASSERT(lay.cache_mb == c.exp_mb);
+        EXTENSA_ASSERT(lay.entries == c.exp_entries);
+        EXTENSA_ASSERT((lay.entries & (lay.entries - 1u)) == 0u);
+        EXTENSA_ASSERT(lay.mask == lay.entries - 1u);
+        EXTENSA_ASSERT(lay.hash_shift == c.exp_shift);
+
+        // Verify indexing covers both lower and upper halves of the table (no truncated hash bits!)
+        uint32_t upper_hits = 0;
+        for (uint64_t gid = 0; gid < 4096u; ++gid) {
+            const uint32_t idx = lay.index(gid * 97u + 13u);
+            EXTENSA_ASSERT(idx < lay.entries);
+            if (idx >= (lay.entries >> 1)) ++upper_hits;
+        }
+        EXTENSA_ASSERT(upper_hits > 1500u && upper_hits < 2600u);
+    }
+
+    // Verify default 8 MiB matches legacy ((gid * golden) >> 48) & 65535 bit-for-bit
+    const PleCacheLayout def = compute_ple_cache_layout(PleCacheLayout::kDefaultMb);
+    for (uint64_t gid = 0; gid < 10000u; ++gid) {
+        const uint32_t legacy = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & 65535u;
+        EXTENSA_ASSERT(def.index(gid) == legacy);
+    }
+
+    std::printf("[PASS] p1_ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
+}
+
 int main() {
     test_json();
     test_tool_calling();
@@ -4453,6 +4749,9 @@ int main() {
     test_tool_choice_runner();
     test_anthropic_protocol();
     test_http_transport_helpers();
+    test_p1_cpu_topology_physical_cores();
+    test_p1_iouring_timeout_and_pread_fallback();
+    test_p1_ple_cache_layout();
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
     test_stage1_fixes();

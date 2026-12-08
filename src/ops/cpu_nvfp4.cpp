@@ -49,53 +49,14 @@ inline const float* fp8_lut() {
     return lut.v;
 }
 
-// Parse Linux sysfs CPU list (e.g. "0-5" or "0,2-5,8") into vector of CPU IDs.
+// Parse Linux sysfs CPU list file (e.g. "0-5" or "0,2-5,8") into vector of CPU IDs.
 void parse_cpu_list_file(const char* path, std::vector<uint32_t>& out) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) return;
     std::string line;
     std::getline(ifs, line);
-    size_t i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && (line[i] == ',' || line[i] == ' ' || line[i] == '\n' || line[i] == '\r')) ++i;
-        if (i >= line.size()) break;
-        size_t j = i;
-        while (j < line.size() && line[j] >= '0' && line[j] <= '9') ++j;
-        if (j == i) break;
-        const uint32_t a = static_cast<uint32_t>(std::stoul(line.substr(i, j - i)));
-        if (j < line.size() && line[j] == '-') {
-            size_t k = j + 1;
-            size_t m = k;
-            while (m < line.size() && line[m] >= '0' && line[m] <= '9') ++m;
-            if (m > k) {
-                const uint32_t b = static_cast<uint32_t>(std::stoul(line.substr(k, m - k)));
-                for (uint32_t c = a; c <= b; ++c) out.push_back(c);
-                i = m;
-                continue;
-            }
-        }
-        out.push_back(a);
-        i = j;
-    }
-}
-
-// Discover hybrid Intel P-cores + E-cores from sysfs (excluding LP-E cores with no L3!),
-// falling back cleanly to 0..hw-1 on non-hybrid CPUs.
-std::vector<uint32_t> discover_fast_cpus(uint32_t hw) {
-    std::vector<uint32_t> p_cores, e_cores;
-    parse_cpu_list_file("/sys/devices/cpu_core/cpus", p_cores);
-    parse_cpu_list_file("/sys/devices/cpu_atom/cpus", e_cores);
-    std::vector<uint32_t> cpus;
-    cpus.reserve(hw);
-    if (!p_cores.empty()) {
-        for (uint32_t c : p_cores) cpus.push_back(c);
-        for (uint32_t c : e_cores) cpus.push_back(c);
-    }
-    if (cpus.empty()) {
-        const uint32_t cap = (hw >= 16u) ? 14u : hw;
-        for (uint32_t c = 0; c < cap; ++c) cpus.push_back(c);
-    }
-    return cpus;
+    std::vector<uint32_t> parsed = parse_cpu_list_string(line);
+    out.insert(out.end(), parsed.begin(), parsed.end());
 }
 
 // Stage 5A: Branchless 8-wide AVX2 UE4M3 -> FP32 scale decode (0 LUT loads, 100% bit-exact for all 128 UE4M3 codes!)
@@ -482,14 +443,141 @@ void pin_thread_to_cpu(uint32_t cpu_idx) {
 
 }  // namespace
 
+std::vector<uint32_t> parse_cpu_list_string(const std::string& text) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() &&
+               (text[i] == ',' || text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) {
+            ++i;
+        }
+        if (i >= text.size()) break;
+        size_t j = i;
+        while (j < text.size() && text[j] >= '0' && text[j] <= '9') ++j;
+        if (j == i) break;
+        const uint32_t a = static_cast<uint32_t>(std::stoul(text.substr(i, j - i)));
+        if (j < text.size() && text[j] == '-') {
+            const size_t k = j + 1;
+            size_t m = k;
+            while (m < text.size() && text[m] >= '0' && text[m] <= '9') ++m;
+            if (m > k) {
+                const uint32_t b = static_cast<uint32_t>(std::stoul(text.substr(k, m - k)));
+                if (b >= a && (b - a) <= 4096u) {
+                    for (uint32_t c = a; c <= b; ++c) out.push_back(c);
+                } else {
+                    out.push_back(a);
+                }
+                i = m;
+                continue;
+            }
+        }
+        out.push_back(a);
+        i = j;
+    }
+    return out;
+}
+
+std::vector<uint32_t> select_one_per_physical_core(const std::vector<uint32_t>& candidates,
+                                                   const std::vector<std::vector<uint32_t>>& siblings_by_cpu) {
+    uint32_t max_id = 0;
+    for (uint32_t c : candidates) max_id = std::max(max_id, c);
+    for (const auto& sibs : siblings_by_cpu) {
+        for (uint32_t s : sibs) max_id = std::max(max_id, s);
+    }
+
+    std::vector<uint8_t> claimed(static_cast<size_t>(max_id) + 1u, 0u);
+    std::vector<uint32_t> selected;
+    selected.reserve(candidates.size());
+
+    for (uint32_t c : candidates) {
+        if (claimed[c]) continue;
+        selected.push_back(c);
+        claimed[c] = 1u;
+        if (c < siblings_by_cpu.size()) {
+            for (uint32_t sib : siblings_by_cpu[c]) {
+                claimed[sib] = 1u;
+            }
+        }
+    }
+    return selected;
+}
+
+CpuTopologyPlan build_cpu_topology_plan(uint32_t hw,
+                                        const std::vector<uint32_t>& p_cores,
+                                        const std::vector<uint32_t>& e_cores,
+                                        const std::vector<std::vector<uint32_t>>& siblings_by_cpu) {
+    hw = std::max<uint32_t>(1u, hw);
+    CpuTopologyPlan plan;
+
+    std::vector<uint32_t> candidates;
+    if (!p_cores.empty()) {
+        candidates.reserve(p_cores.size() + e_cores.size());
+        candidates.insert(candidates.end(), p_cores.begin(), p_cores.end());
+        candidates.insert(candidates.end(), e_cores.begin(), e_cores.end());
+    } else {
+        candidates.reserve(hw);
+        for (uint32_t c = 0; c < hw; ++c) candidates.push_back(c);
+    }
+
+    plan.physical_cpus = select_one_per_physical_core(candidates, siblings_by_cpu);
+    if (plan.physical_cpus.empty()) {
+        for (uint32_t c = 0; c < hw; ++c) plan.physical_cpus.push_back(c);
+    }
+
+    uint32_t max_id = hw - 1u;
+    for (uint32_t c : plan.physical_cpus) max_id = std::max(max_id, c);
+    for (uint32_t c : candidates) max_id = std::max(max_id, c);
+
+    std::vector<uint8_t> added(static_cast<size_t>(max_id) + 1u, 0u);
+    plan.all_cpus.reserve(std::max<size_t>(hw, plan.physical_cpus.size()));
+    auto push_unique = [&](uint32_t c) {
+        if (c < added.size() && !added[c]) {
+            added[c] = 1u;
+            plan.all_cpus.push_back(c);
+        }
+    };
+    for (uint32_t c : plan.physical_cpus) push_unique(c);
+    for (uint32_t c : candidates) push_unique(c);
+    for (uint32_t c = 0; c < hw; ++c) push_unique(c);
+
+    constexpr uint32_t kMaxDefaultThreads = 16u;
+    const uint32_t phys = static_cast<uint32_t>(plan.physical_cpus.size());
+    if (phys >= hw && hw >= 4u) {
+        // Non-SMT, non-hybrid (or sysfs topology unavailable): leave 1 core for OS/CUDA headroom.
+        plan.default_threads = std::min<uint32_t>(phys - 1u, kMaxDefaultThreads);
+    } else {
+        // Intel hybrid (LP-E cores provide headroom) or SMT (idle siblings provide headroom): 1 worker per physical core.
+        plan.default_threads = std::clamp(phys, 1u, kMaxDefaultThreads);
+    }
+    return plan;
+}
+
+CpuTopologyPlan discover_cpu_topology() {
+    const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    std::vector<uint32_t> p_cores, e_cores;
+    parse_cpu_list_file("/sys/devices/cpu_core/cpus", p_cores);
+    parse_cpu_list_file("/sys/devices/cpu_atom/cpus", e_cores);
+
+    uint32_t max_cpu = hw;
+    for (uint32_t c : p_cores) max_cpu = std::max(max_cpu, c + 1u);
+    for (uint32_t c : e_cores) max_cpu = std::max(max_cpu, c + 1u);
+
+    std::vector<std::vector<uint32_t>> siblings_by_cpu(max_cpu);
+    for (uint32_t c = 0; c < max_cpu; ++c) {
+        const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list";
+        parse_cpu_list_file(path.c_str(), siblings_by_cpu[c]);
+    }
+    return build_cpu_topology_plan(hw, p_cores, e_cores, siblings_by_cpu);
+}
+
 CpuNvfp4Pool::~CpuNvfp4Pool() { shutdown(); }
 
 void CpuNvfp4Pool::init(uint32_t num_threads) {
     shutdown();
-    const uint32_t hw = std::max<uint32_t>(1, std::thread::hardware_concurrency());
-    worker_cpus_ = discover_fast_cpus(hw);
-    const uint32_t max_fast = static_cast<uint32_t>(worker_cpus_.size());
-    num_threads_ = std::clamp(num_threads, 1u, max_fast);
+    const CpuTopologyPlan topo = discover_cpu_topology();
+    const uint32_t hw = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.all_cpus.size()));
+    worker_cpus_ = topo.all_cpus;
+    num_threads_ = (num_threads == 0u) ? topo.default_threads : std::clamp(num_threads, 1u, hw);
     stop_.store(false, std::memory_order_relaxed);
     epoch_.store(0, std::memory_order_relaxed);
 

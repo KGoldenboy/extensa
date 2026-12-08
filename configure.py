@@ -33,11 +33,13 @@ MODEL_SOURCES = {
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
             "src/models/qwen4_moe/weights.cpp",
+            "src/models/qwen4_moe/vision.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
             "src/models/qwen4_moe/engine.cpp",
         ],
         "cu": [
             "src/models/qwen4_moe/ops.cu",
+            "src/models/qwen4_moe/vision_ops.cu",
             "src/models/qwen4_moe/dflash2_ops.cu",
         ],
         "define": "EXTENSA_MODEL_QWEN4_MOE=1",

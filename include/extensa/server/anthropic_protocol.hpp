@@ -33,9 +33,15 @@ struct AnthropicToolChoice {
     bool disable_parallel_tool_use{false};
 };
 
+struct AnthropicImageBlock {
+    std::string media_type;
+    std::vector<uint8_t> bytes;
+};
+
 struct AnthropicRequest {
     std::string model;
     std::vector<tokenizer::ChatMessage> messages;
+    std::vector<AnthropicImageBlock> images;  // decoded base64 image payloads in reading order
     tokenizer::ChatOptions chat_opts;
     ToolParamSchemas tool_schemas;
     std::vector<std::string> tool_names;  // declared tool names (empty if tool_choice == None)

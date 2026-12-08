@@ -61,8 +61,12 @@ struct Qwen4A3BShape {
 
     // Vocabulary
     static constexpr uint32_t kVocabSize = 248320;
-    static constexpr int32_t kEosTokenId = 248046;    // <|im_end|>
-    static constexpr int32_t kEotTokenId = 248044;    // <|endoftext|>
+    static constexpr int32_t kEosTokenId = 248046;          // <|im_end|>
+    static constexpr int32_t kEotTokenId = 248044;          // <|endoftext|>
+    static constexpr int32_t kVisionStartTokenId = 248053;  // <|vision_start|>
+    static constexpr int32_t kVisionEndTokenId = 248054;    // <|vision_end|>
+    static constexpr int32_t kImagePadTokenId = 248056;     // <|image_pad|>
+    static constexpr int32_t kVideoPadTokenId = 248057;     // <|video_pad|>
 
     // Uniform packed NVFP4 expert slot layout (256-byte aligned!)
     // Matches RadixArk ModelOpt: gate_proj [512, 2048], up_proj [512, 2048], down_proj [2048, 512]

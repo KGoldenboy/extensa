@@ -310,11 +310,29 @@ std::vector<int32_t> Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>&
     const int32_t think_c = special_id("</think>");
     const int32_t tool_call_o = special_id("<tool_call>");
     const int32_t tool_call_c = special_id("</tool_call>");
+    const int32_t vision_start = special_id("<|vision_start|>");
+    const int32_t vision_end = special_id("<|vision_end|>");
+    const int32_t image_pad = special_id("<|image_pad|>");
 
     auto push_ord = [&](std::string_view s) { encode_ordinary(s, ids); };
     auto push_ctrl = [&](int32_t id, std::string_view fallback) {
         if (id >= 0) ids.push_back(id);
         else push_ord(fallback);
+    };
+    auto push_message_content = [&](const ChatMessage& m) {
+        if (m.parts.empty()) {
+            push_ord(m.content);
+            return;
+        }
+        for (const auto& p : m.parts) {
+            if (p.kind == ContentPart::Kind::Image) {
+                push_ctrl(vision_start, "<|vision_start|>");
+                push_ctrl(image_pad, "<|image_pad|>");
+                push_ctrl(vision_end, "<|vision_end|>");
+            } else {
+                push_ord(p.text);
+            }
+        }
     };
 
     // 1. Default system turn with reasoning effort
@@ -412,7 +430,7 @@ std::vector<int32_t> Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>&
             ids.push_back(im_start);
             push_ord(role);
             push_ord("\n");
-            push_ord(m.content);
+            push_message_content(m);
             ids.push_back(im_end);
             push_ord("\n");
         } else if (role == "assistant") {

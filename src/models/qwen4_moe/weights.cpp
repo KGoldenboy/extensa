@@ -188,6 +188,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
 
+    this->model_dir = model_dir;
     if (!load_config(model_dir, config, err)) return false;
     std::string mismatch;
     if (!config.matches_a3b_shape(mismatch)) {

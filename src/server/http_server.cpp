@@ -629,6 +629,7 @@ enum class StopReasonKind : uint8_t {
 struct GenerationParams {
     std::string req_id;
     std::vector<tokenizer::ChatMessage> messages;
+    std::vector<models::qwen4_moe::RgbImage> images;
     tokenizer::ChatOptions chat_opts;
     ToolParamSchemas tool_schemas;
     bool tools_enabled{false};
@@ -699,8 +700,6 @@ void run_generation(socket_t fd,
         res.err = "prompt empty or exceeds context length";
         return;
     }
-    res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
-    const uint32_t max_tokens = std::min<uint32_t>(params.max_tokens, engine.max_ctx() - res.prompt_tokens);
 
     uint32_t sys_prefix_hint = 0;
     std::vector<uint32_t> extra_ckpt_hints;
@@ -721,9 +720,21 @@ void run_generation(socket_t fd,
 
     // Batched + Radix Tree prefix-cached prefill with mid-prefill disconnect cancellation.
     const auto t_pf0 = std::chrono::steady_clock::now();
-    const bool pf_ok = engine.prefill_cached(prompt_ids, res.cached_tokens, res.err,
-                                             sys_prefix_hint, extra_ckpt_hints,
-                                             cancel_check, &res.prefill_cancelled);
+    std::vector<int32_t> expanded_ids;
+    bool pf_ok = false;
+    if (!params.images.empty()) {
+        pf_ok = engine.prefill_multimodal_cached(prompt_ids, params.images, expanded_ids, res.cached_tokens, res.err,
+                                                 sys_prefix_hint, cancel_check, &res.prefill_cancelled);
+        res.prompt_tokens = static_cast<uint32_t>(expanded_ids.empty() ? prompt_ids.size() : expanded_ids.size());
+    } else {
+        res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+        pf_ok = engine.prefill_cached(prompt_ids, res.cached_tokens, res.err,
+                                      sys_prefix_hint, extra_ckpt_hints,
+                                      cancel_check, &res.prefill_cancelled);
+    }
+    const uint32_t max_tokens = (res.prompt_tokens < engine.max_ctx())
+                                    ? std::min<uint32_t>(params.max_tokens, engine.max_ctx() - res.prompt_tokens)
+                                    : 0u;
     res.prefill_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
     if (!pf_ok) {
         if (res.prefill_cancelled) {
@@ -1063,10 +1074,11 @@ void handle_chat_completions(socket_t fd,
             if (c->is_string()) {
                 cm.content = c->as_string();
             } else if (c->is_array()) {
-                for (const auto& part : c->as_array()) {
-                    if (part.is_object() && part.get("text") && part.get("text")->is_string()) {
-                        cm.content += part.get("text")->as_string();
-                    }
+                std::string img_err;
+                if (!parse_openai_content_array(*c, cm, gen.images, img_err)) {
+                    send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                                        "invalid_request_error", img_err);
+                    return;
                 }
             }
         }
@@ -1479,6 +1491,17 @@ void handle_anthropic_messages(socket_t fd,
     GenerationParams gen;
     gen.req_id = msg_id;
     gen.messages = std::move(areq.messages);
+    gen.images.reserve(areq.images.size());
+    for (const auto& ib : areq.images) {
+        models::qwen4_moe::RgbImage decoded;
+        std::string img_err;
+        if (!models::qwen4_moe::decode_image_bytes(ib.bytes.data(), ib.bytes.size(), decoded, img_err)) {
+            send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                                "invalid_request_error", "failed to decode image (" + ib.media_type + "): " + img_err);
+            return;
+        }
+        gen.images.push_back(std::move(decoded));
+    }
     gen.chat_opts = std::move(areq.chat_opts);
     gen.tool_schemas = std::move(areq.tool_schemas);
     gen.tools_enabled = !gen.chat_opts.tools.empty();
@@ -1743,6 +1766,60 @@ private:
 };
 
 }  // namespace
+
+bool parse_openai_content_array(const json::Value& content_arr,
+                                tokenizer::ChatMessage& out_msg,
+                                std::vector<models::qwen4_moe::RgbImage>& out_images,
+                                std::string& err) {
+    if (!content_arr.is_array()) {
+        err = "message content must be an array";
+        return false;
+    }
+    std::vector<tokenizer::ContentPart> parts;
+    bool has_image = false;
+    for (const auto& part : content_arr.as_array()) {
+        if (!part.is_object()) continue;
+        const auto* tv = part.get("type");
+        const std::string ptype = (tv && tv->is_string()) ? tv->as_string() : std::string{};
+        if (ptype == "image_url") {
+            const auto* iu = part.get("image_url");
+            std::string url;
+            if (iu && iu->is_object()) {
+                const auto* uv = iu->get("url");
+                if (!uv || !uv->is_string()) {
+                    err = "image_url.url must be a string";
+                    return false;
+                }
+                url = uv->as_string();
+            } else if (iu && iu->is_string()) {
+                url = iu->as_string();
+            } else {
+                err = "image_url part requires image_url.url";
+                return false;
+            }
+            std::string mime;
+            std::vector<uint8_t> raw_bytes;
+            if (!models::qwen4_moe::parse_data_uri_base64(url, mime, raw_bytes, err)) {
+                return false;
+            }
+            models::qwen4_moe::RgbImage img;
+            if (!models::qwen4_moe::decode_image_bytes(raw_bytes.data(), raw_bytes.size(), img, err)) {
+                err = "failed to decode image_url (" + mime + "): " + err;
+                return false;
+            }
+            out_images.push_back(std::move(img));
+            parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
+            has_image = true;
+        } else if (const auto* txt = part.get("text"); txt && txt->is_string()) {
+            out_msg.content += txt->as_string();
+            parts.push_back({tokenizer::ContentPart::Kind::Text, txt->as_string()});
+        }
+    }
+    if (has_image) {
+        out_msg.parts = std::move(parts);
+    }
+    return true;
+}
 
 int run_openai_server(const ServerHooks& hooks,
                       const tokenizer::Qwen4Tokenizer& tokenizer,

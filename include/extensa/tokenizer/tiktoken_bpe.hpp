@@ -17,6 +17,12 @@ struct ToolCall {
     bool has_id{false};
 };
 
+struct ContentPart {
+    enum class Kind : uint8_t { Text = 0, Image = 1 };
+    Kind kind{Kind::Text};
+    std::string text;
+};
+
 struct ChatMessage {
     std::string role;               // "system", "developer", "user", "assistant", "tool"
     std::string content;
@@ -24,6 +30,7 @@ struct ChatMessage {
     std::vector<ToolCall> tool_calls{};  // assistant turns only
     std::string tool_call_id{};     // tool turns only: matches assistant tool_calls[].id
     bool has_tool_call_id{false};
+    std::vector<ContentPart> parts{};    // optional ordered multimodal parts (overrides `content` when non-empty)
 };
 
 struct ChatOptions {

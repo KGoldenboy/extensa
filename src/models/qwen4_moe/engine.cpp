@@ -69,6 +69,7 @@ PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb) {
 Qwen4Engine::~Qwen4Engine() { release(); }
 
 void Qwen4Engine::release() {
+    vision_.release();
     cpu_pool_.shutdown();
     blas_.release();
     if (ev_a_) { cuda_event_destroy(ev_a_); ev_a_ = nullptr; }
@@ -512,6 +513,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     ple_cache_tags_.assign(ple_cache_layout_.entries, UINT64_MAX);
     ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
 
+    // 7. Initialize Vision config metadata (0 VRAM / 0 weight RAM until first image is processed)
+    if (!w_->model_dir.empty()) {
+        std::string verr;
+        if (!vision_.init(w_->model_dir, verr)) {
+            std::fprintf(stderr, "[extensa] vision config warning: %s\n", verr.c_str());
+        }
+    }
+
     return reset(err);
 }
 
@@ -836,6 +845,8 @@ void Qwen4Engine::ngram_rebuild() {
 
 bool Qwen4Engine::reset(std::string& err) {
     pos_ = 0;
+    rope_delta_ = 0;
+    has_multimodal_history_ = false;
     prev_tok1_ = -1;
     prev_tok2_ = -1;
     draft_oov_rej_ = 0;
@@ -939,6 +950,8 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     history_tokens_ = cp.tokens;
     ngram_rebuild();
     pos_ = cp.pos;
+    rope_delta_ = 0;
+    has_multimodal_history_ = false;
     prev_tok1_ = cp.prev_tok1;
     prev_tok2_ = cp.prev_tok2;
     cp.last_used_seq = radix_cache_.next_lru();
@@ -1812,13 +1825,13 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             if (!kernels::qsa_prep_qkv_rope_i8(d_qsa_qfull_, d_qsa_k_, d_qsa_v_, lw.qsa_q_norm, lw.qsa_k_norm,
                                                d_qsa_q_, nullptr, nullptr, nullptr, nullptr, pos_,
                                                S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, S::kQsaRopeDim,
-                                               eps, w_->config.rope_theta, stream_, err, kv)) {
+                                               eps, w_->config.rope_theta, stream_, err, kv, rope_delta_)) {
                 return false;
             }
             if (!kernels::qsa_indexer_append_k(d_idx_qk_ + S::kIdxQHeads * S::kIdxHeadDim, lw.idx_k_ln,
                                                d_idx_tail_[qsa_idx], nullptr, pos_,
                                                S::kIdxHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                               stream_, err, kv)) {
+                                               stream_, err, kv, rope_delta_)) {
                 return false;
             }
 
@@ -1830,7 +1843,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                 if (!kernels::qsa_indexer_select(d_idx_qk_, lw.idx_q_ln, nullptr,
                                                  d_idx_scores_, d_idx_cells_, pos_, budget,
                                                  S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                 eps, w_->config.rope_theta, stream_, err, kv)) {
+                                                 eps, w_->config.rope_theta, stream_, err, kv, rope_delta_)) {
                     return false;
                 }
                 const int32_t tail_len = seq_len & 3;
@@ -2355,10 +2368,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 int32_t* verify_topk_ids_dev,
                                 float* verify_topk_vals_dev,
                                 uint32_t verify_topk_k,
-                                uint32_t branch_split) {
+                                uint32_t branch_split,
+                                const uint16_t* vision_embs_bf16,
+                                uint32_t* vision_cursor,
+                                uint32_t vision_emb_count,
+                                const int32_t* d_mrope_pos3d_all) {
     using S = Qwen4A3BShape;
     if (batch == 0) return true;
-    if (batch == 1 && !verify_mode) return forward_token(token_ids[0], compute_last_logits, err);
+    if (batch == 1 && !verify_mode && vision_embs_bf16 == nullptr && d_mrope_pos3d_all == nullptr) {
+        return forward_token(token_ids[0], compute_last_logits, err);
+    }
     if (pos_ < 0 || static_cast<uint32_t>(pos_) + batch > max_ctx_) {
         err = "context length exceeded in forward_chunk";
         return false;
@@ -2441,9 +2460,20 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             prev_tok2_ = prev_tok1_;
             prev_tok1_ = tok;
         }
-        std::memcpy(h_b_emb_ + t * S::kHiddenSize,
-                    w_->host_embed_tokens.data() + static_cast<size_t>(tok) * S::kHiddenSize,
-                    S::kHiddenSize * sizeof(uint16_t));
+        if (vision_embs_bf16 != nullptr && vision_cursor != nullptr &&
+            tok == vision_.config().image_token_id) {
+            if (*vision_cursor >= vision_emb_count) {
+                err = "vision embedding cursor overflow in forward_chunk";
+                return false;
+            }
+            std::memcpy(h_b_emb_ + t * S::kHiddenSize,
+                        vision_embs_bf16 + static_cast<size_t>((*vision_cursor)++) * S::kHiddenSize,
+                        S::kHiddenSize * sizeof(uint16_t));
+        } else {
+            std::memcpy(h_b_emb_ + t * S::kHiddenSize,
+                        w_->host_embed_tokens.data() + static_cast<size_t>(tok) * S::kHiddenSize,
+                        S::kHiddenSize * sizeof(uint16_t));
+        }
     }
 
     if (!cuda_copy_h2d_async(d_b_emb_bf16_, h_b_emb_, batch * S::kHiddenSize * sizeof(uint16_t), stream_, err)) return false;
@@ -2591,7 +2621,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                       nullptr, nullptr, nullptr, nullptr,
                                                       base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                       S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                      stream_, err, kv, branch_split)) {
+                                                      stream_, err, kv, branch_split, rope_delta_, d_mrope_pos3d_all)) {
                 return false;
             }
             float* save_idx_k = (verify_mode && branch_split > 0u && d_verify_qsa_idx_k_ != nullptr)
@@ -2603,7 +2633,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                       eps, w_->config.rope_theta,
                                                       verify_mode ? d_verify_idx_tail_snaps_[0] : nullptr,
                                                       idx_tail_snap_stride_bytes_, idx_tail_off_[qsa_idx],
-                                                      stream_, err, kv, branch_split, save_idx_k)) {
+                                                      stream_, err, kv, branch_split, save_idx_k,
+                                                      rope_delta_, d_mrope_pos3d_all)) {
                 return false;
             }
 
@@ -2624,7 +2655,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                         d_idx_scores_, scores_stride, d_idx_cells_,
                                                         base_pos, batch, budget,
                                                         S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                        eps, w_->config.rope_theta, stream_, err, kv, branch_split)) {
+                                                        eps, w_->config.rope_theta, stream_, err, kv, branch_split,
+                                                        rope_delta_, d_mrope_pos3d_all)) {
                     return false;
                 }
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
@@ -2649,7 +2681,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         if (!kernels::qsa_indexer_select(idx_t, lw.idx_q_ln, nullptr,
                                                          d_idx_scores_, d_idx_cells_, cur_pos, budget,
                                                          S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                         eps, w_->config.rope_theta, stream_, err, kv))
+                                                         eps, w_->config.rope_theta, stream_, err, kv,
+                                                         rope_delta_, d_mrope_pos3d_all))
                             return false;
                         const int32_t tail_len = seq_len & 3;
                         const int32_t need_blocks = (budget - tail_len) >> 2;
@@ -3766,7 +3799,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                                           d_idx_tail_[qsa_i], nullptr,
                                                           base_pos + 1, n_move, S::kIdxHeadDim, S::kQsaRopeDim,
                                                           w_->config.rms_norm_eps, w_->config.rope_theta,
-                                                          nullptr, 0, 0, stream_, err, kv)) {
+                                                          nullptr, 0, 0, stream_, err, kv, 0u, nullptr, rope_delta_)) {
                     return false;
                 }
                 ++qsa_i;
@@ -3829,7 +3862,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       bool compute_last_logits,
                                       std::string& err,
                                       CancelCheck cancel,
-                                      bool* out_cancelled) {
+                                      bool* out_cancelled,
+                                      const uint16_t* vision_embs_bf16,
+                                      uint32_t* vision_cursor,
+                                      uint32_t vision_emb_count,
+                                      const int32_t* d_mrope_pos3d_all) {
     using S = Qwen4A3BShape;
     constexpr uint32_t kMaxMegaBatch = 4096u;
     constexpr uint32_t kDenseTile = 256u;
@@ -3958,7 +3995,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 return false;
             }
             const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, batch - off);
-            if (!forward_chunk(token_ids + off, c, (off + c == batch) && compute_last_logits, err)) return false;
+            if (!forward_chunk(token_ids + off, c, (off + c == batch) && compute_last_logits, err,
+                               false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                               vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all)) return false;
             off += c;
         }
         return true;
@@ -4164,9 +4203,21 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     for (uint32_t off = 0; off < batch; off += T) {
         const uint32_t tc = std::min<uint32_t>(T, batch - off);
         for (uint32_t t = 0; t < tc; ++t) {
-            std::memcpy(h_emb + static_cast<size_t>(t) * S::kHiddenSize,
-                        w_->host_embed_tokens.data() + static_cast<size_t>(token_ids[off + t]) * S::kHiddenSize,
-                        S::kHiddenSize * sizeof(uint16_t));
+            const int32_t tok = token_ids[off + t];
+            if (vision_embs_bf16 != nullptr && vision_cursor != nullptr &&
+                tok == vision_.config().image_token_id) {
+                if (*vision_cursor >= vision_emb_count) {
+                    err = "vision embedding cursor overflow in forward_prefill_gpu";
+                    std::string tmp; restore_borrowed_slots(tmp, false); return false;
+                }
+                std::memcpy(h_emb + static_cast<size_t>(t) * S::kHiddenSize,
+                            vision_embs_bf16 + static_cast<size_t>((*vision_cursor)++) * S::kHiddenSize,
+                            S::kHiddenSize * sizeof(uint16_t));
+            } else {
+                std::memcpy(h_emb + static_cast<size_t>(t) * S::kHiddenSize,
+                            w_->host_embed_tokens.data() + static_cast<size_t>(tok) * S::kHiddenSize,
+                            S::kHiddenSize * sizeof(uint16_t));
+            }
         }
         if (!cuda_copy_h2d_async(d_t_emb, h_emb, static_cast<size_t>(tc) * S::kHiddenSize * sizeof(uint16_t), stream_, err)) {
             std::string tmp; restore_borrowed_slots(tmp, false); return false;
@@ -4445,12 +4496,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                           nullptr, nullptr, nullptr, nullptr,
                                                           cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                           S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                          stream_, err, kv))
+                                                          stream_, err, kv, 0u, rope_delta_, d_mrope_pos3d_all))
                     return fail();
                 if (!kernels::qsa_indexer_append_k_window(d_t_tmp512, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
                                                           lw.idx_k_ln, d_idx_tail_[qsa_idx], nullptr,
                                                           cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                          eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv))
+                                                          eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv,
+                                                          0u, nullptr, rope_delta_, d_mrope_pos3d_all))
                     return fail();
                 if (cur_base + static_cast<int32_t>(tc) <= budget) {
                     if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
@@ -4463,7 +4515,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                             d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
                                                             cur_base, tc, budget,
                                                             S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                            eps, w_->config.rope_theta, stream_, err, kv))
+                                                            eps, w_->config.rope_theta, stream_, err, kv,
+                                                            0u, rope_delta_, d_mrope_pos3d_all))
                         return fail();
                     if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                  d_t_tmp8192, d_t_tmp4096,
@@ -4960,7 +5013,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     };
 
     // 1. Check exact live continuation (zero-copy instant continuation!)
-    if (!history_tokens_.empty() && prompt_ids.size() > history_tokens_.size() &&
+    if (!has_multimodal_history_ && !history_tokens_.empty() && prompt_ids.size() > history_tokens_.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
         out_cached_tokens = static_cast<uint32_t>(history_tokens_.size());
         radix_cache_.record_hit(out_cached_tokens);
@@ -4968,7 +5021,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     }
 
     // 2. Auto-park the current live chat into the Radix Tree before switching away (~1-5 ms with KV page dedup!)
-    if (history_tokens_.size() >= 16u) {
+    if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
         if (!save_checkpoint_entry(err)) return false;
     }
 
@@ -4993,6 +5046,307 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         }
     }
     return prefill_tail_with_checkpoints(0);
+}
+
+bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
+                                VisionEmbeddingBatch& out,
+                                std::string& err) {
+    using S = Qwen4A3BShape;
+    out = VisionEmbeddingBatch{};
+    if (images.empty()) return true;
+    if (!vision_.is_available()) {
+        err = "this checkpoint does not include Qwen4 vision weights";
+        return false;
+    }
+
+    uint32_t total_patches = 0;
+    for (const auto& im : images) total_patches += im.grid.num_patches();
+    const uint64_t need_bytes = vision_.estimate_workspace_bytes(total_patches);
+    const uint32_t n_slots = active_expert_slots_;
+    const uint32_t n_borrow = static_cast<uint32_t>((need_bytes + S::kExpertSlotBytes - 1ull) / S::kExpertSlotBytes);
+
+    // Drain any in-flight promotions before touching tail expert slots!
+    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    for (auto& ps : promo_ring_) {
+        if (ps.active) {
+            if (ps.vram_slot < active_expert_slots_) {
+                slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+                expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+                heap_push(ps.vram_slot);
+                device_expert_map_dirty_ = true;
+            }
+            ps.active = false;
+        }
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    uint8_t* cache_base = w_->expert_cache_vram.base();
+    const uint8_t* host_base = w_->pinned_experts.host_base();
+
+    if (cache_base != nullptr && host_base != nullptr && n_borrow + 64u <= n_slots) {
+        const uint32_t active_slots = n_slots - n_borrow;
+        uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * S::kExpertSlotBytes;
+        const uint64_t borrow_bytes = static_cast<uint64_t>(n_borrow) * S::kExpertSlotBytes;
+
+        const bool ok = vision_.encode_images(images, out, &blas_, stream_, copy_stream_, borrow_base, borrow_bytes, err);
+
+        // Always restore borrowed tail expert slots so text-only/decode VRAM expert cache is 100% preserved!
+        std::string rerr;
+        bool restore_ok = true;
+        for (uint32_t s = active_slots; s < n_slots; ++s) {
+            const int32_t gid = slot_to_expert_[s];
+            if (gid >= 0) {
+                const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
+                if (!cuda_copy_h2d_async(dst_vram, src_host, S::kExpertSlotBytes, copy_stream_, rerr)) {
+                    restore_ok = false;
+                    break;
+                }
+            }
+        }
+        if (restore_ok) restore_ok = cuda_stream_sync(copy_stream_, rerr);
+        if (!ok) return false;
+        if (!restore_ok) {
+            err = rerr;
+            return false;
+        }
+        return true;
+    }
+
+    // Fallback: transient VRAM allocation (e.g. when expert cache is tiny or disabled).
+    return vision_.encode_images(images, out, &blas_, stream_, copy_stream_, nullptr, 0, err);
+}
+
+bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
+                                           uint32_t count,
+                                           const uint16_t* vision_embs_bf16,
+                                           uint32_t vision_emb_count,
+                                           const std::vector<RopePos3D>& full_pos3d,
+                                           int32_t rope_delta_after,
+                                           bool compute_last_logits,
+                                           std::string& err,
+                                           CancelCheck cancel,
+                                           bool* out_cancelled) {
+    if (out_cancelled) *out_cancelled = false;
+    auto check_cancelled = [&]() -> bool {
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (check_cancelled()) return false;
+    if (count == 0u) return true;
+    if (full_pos3d.size() < static_cast<size_t>(pos_) + count) {
+        err = "full_pos3d shorter than target KV range";
+        return false;
+    }
+
+    // Upload compact 3D mRoPE table [total_len, 3] (48 KiB for 4K tokens) into a transient VRAM buffer.
+    std::vector<int32_t> flat_pos3d(full_pos3d.size() * 3u);
+    for (size_t i = 0; i < full_pos3d.size(); ++i) {
+        flat_pos3d[i * 3u + 0u] = full_pos3d[i].t;
+        flat_pos3d[i * 3u + 1u] = full_pos3d[i].h;
+        flat_pos3d[i * 3u + 2u] = full_pos3d[i].w;
+    }
+    VramArena mrope_arena;
+    const uint64_t pos_bytes = static_cast<uint64_t>(flat_pos3d.size()) * sizeof(int32_t);
+    if (!mrope_arena.init(align_up(pos_bytes, 256ull), err)) return false;
+    auto* d_pos3d = reinterpret_cast<int32_t*>(mrope_arena.base());
+    if (!cuda_copy_h2d_async(d_pos3d, flat_pos3d.data(), pos_bytes, stream_, err)) return false;
+
+    if (drafter_) {
+        drafter_->add_supplement_tokens(token_ids, count);
+    }
+
+    uint32_t vision_cursor = 0;
+    uint32_t gpu_prefill_min = 96u;
+    if (const char* env_m = std::getenv("EXTENSA_GPU_PREFILL_MIN")) {
+        const int v = std::atoi(env_m);
+        gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
+    }
+
+    bool ok = true;
+    if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
+        constexpr uint32_t kMaxMega = 4096u;
+        uint32_t off = 0;
+        while (off < count) {
+            if (check_cancelled()) { ok = false; break; }
+            const uint32_t rem = count - off;
+            const uint32_t chunk = std::min<uint32_t>(kMaxMega, rem);
+            const bool is_last = (off + chunk == count);
+            if (chunk >= gpu_prefill_min) {
+                if (!forward_prefill_gpu(token_ids + off, chunk, is_last && compute_last_logits, err,
+                                         cancel, out_cancelled,
+                                         vision_embs_bf16, &vision_cursor, vision_emb_count, d_pos3d)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                uint32_t sub = 0;
+                while (sub < chunk) {
+                    if (check_cancelled()) { ok = false; break; }
+                    const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, chunk - sub);
+                    if (!forward_chunk(token_ids + off + sub, c, is_last && (sub + c == chunk) && compute_last_logits,
+                                       err, false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                                       vision_embs_bf16, &vision_cursor, vision_emb_count, d_pos3d)) {
+                        ok = false;
+                        break;
+                    }
+                    sub += c;
+                }
+                if (!ok) break;
+            }
+            off += chunk;
+        }
+    } else {
+        uint32_t off = 0;
+        while (off < count) {
+            if (check_cancelled()) { ok = false; break; }
+            const uint32_t chunk = std::min<uint32_t>(kMaxDecodeChunk, count - off);
+            const bool is_last = (off + chunk == count);
+            if (!forward_chunk(token_ids + off, chunk, is_last && compute_last_logits, err,
+                               false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                               vision_embs_bf16, &vision_cursor, vision_emb_count, d_pos3d)) {
+                ok = false;
+                break;
+            }
+            off += chunk;
+        }
+    }
+
+    // Sync before mrope_arena goes out of scope so no kernel reads freed d_pos3d.
+    std::string serr;
+    if (!cuda_stream_sync(stream_, serr)) {
+        if (ok) { err = serr; ok = false; }
+    }
+    if (!ok) return false;
+
+    if (vision_cursor != vision_emb_count) {
+        err = "vision embedding count mismatch: consumed " + std::to_string(vision_cursor) + " of " +
+              std::to_string(vision_emb_count);
+        return false;
+    }
+    rope_delta_ = rope_delta_after;
+    has_multimodal_history_ = true;
+    return true;
+}
+
+bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpanded_prompt_ids,
+                                            const std::vector<RgbImage>& images,
+                                            std::vector<int32_t>& out_expanded_ids,
+                                            uint32_t& out_cached_tokens,
+                                            std::string& err,
+                                            uint32_t sys_prefix_hint,
+                                            CancelCheck cancel,
+                                            bool* out_cancelled) {
+    out_cached_tokens = 0;
+    if (out_cancelled) *out_cancelled = false;
+    if (images.empty()) {
+        out_expanded_ids = unexpanded_prompt_ids;
+        return prefill_cached(out_expanded_ids, out_cached_tokens, err, sys_prefix_hint, {}, cancel, out_cancelled);
+    }
+    if (!vision_.is_available()) {
+        err = "this checkpoint does not include Qwen4 vision weights";
+        return false;
+    }
+
+    // Compute a safe per-image max_pixels cap fitting BOTH max_ctx_ and available borrowed VRAM.
+    const auto& vcfg = vision_.config();
+    const uint64_t ms = vcfg.spatial_merge_size;
+    const uint64_t px_per_tok = static_cast<uint64_t>(vcfg.patch_size) * vcfg.patch_size * ms * ms;  // 1024
+    const uint64_t ctx_tok_budget = std::max<uint64_t>(64ull, (static_cast<uint64_t>(max_ctx_) / 2ull) / images.size());
+    uint64_t max_px_cap = std::min<uint64_t>(vcfg.max_pixels, ctx_tok_budget * px_per_tok);
+    // Keep peak vision workspace comfortably inside borrowed VRAM (up to ~4 MP / 4096 vision tokens per request)
+    const uint64_t avail_vram = (active_expert_slots_ > 128u)
+        ? (static_cast<uint64_t>(active_expert_slots_ - 64u) * Qwen4A3BShape::kExpertSlotBytes)
+        : (256ull << 20);
+    // ~42 KB/patch + 164 MiB weights/workspace -> derive safe total patch budget
+    const uint64_t usable_act = (avail_vram > (180ull << 20)) ? (avail_vram - (180ull << 20)) : (64ull << 20);
+    const uint64_t max_total_patches = std::clamp<uint64_t>(usable_act / 43008ull, 256ull, 16384ull);
+    const uint64_t vram_px_per_img = std::max<uint64_t>(vcfg.min_pixels,
+                                                        (max_total_patches / images.size()) * vcfg.patch_size * vcfg.patch_size);
+    max_px_cap = std::min<uint64_t>(max_px_cap, vram_px_per_img);
+
+    std::vector<PreprocessedImage> preproc(images.size());
+    std::vector<ImageGridTHW> grids(images.size());
+    for (size_t i = 0; i < images.size(); ++i) {
+        if (!preprocess_image(images[i], vcfg, preproc[i], err, max_px_cap)) return false;
+        grids[i] = preproc[i].grid;
+    }
+
+    out_expanded_ids = unexpanded_prompt_ids;
+    if (!expand_image_pads(out_expanded_ids, grids, vcfg, err)) return false;
+    if (out_expanded_ids.empty() || out_expanded_ids.size() >= max_ctx_) {
+        err = "multimodal prompt empty or exceeds context length (" + std::to_string(out_expanded_ids.size()) +
+              " >= " + std::to_string(max_ctx_) + ")";
+        return false;
+    }
+
+    std::vector<RopePos3D> full_pos3d;
+    int32_t rope_delta = 0;
+    if (!compute_mrope_positions(out_expanded_ids, grids, vcfg, full_pos3d, rope_delta, err)) return false;
+
+    // Encode all images on GPU using borrowed tail slots (zero permanent VRAM impact!)
+    const auto tv0 = std::chrono::steady_clock::now();
+    VisionEmbeddingBatch vbatch;
+    if (!encode_images(preproc, vbatch, err)) return false;
+    const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+    std::fprintf(stderr, "[extensa] vision: %zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
+                 images.size(), vbatch.total_tokens, tv_sec);
+
+    // Only reuse pure-text prefix strictly before the first vision token (never cache across image pads!).
+    size_t first_vision_idx = out_expanded_ids.size();
+    for (size_t i = 0; i < out_expanded_ids.size(); ++i) {
+        if (out_expanded_ids[i] == vcfg.vision_start_token_id || out_expanded_ids[i] == vcfg.image_token_id) {
+            first_vision_idx = i;
+            break;
+        }
+    }
+
+    // Park prior text-only chat if any
+    if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
+        if (!save_checkpoint_entry(err)) return false;
+    }
+
+    size_t start_off = 0;
+    if (first_vision_idx > 0) {
+        std::vector<int32_t> text_prefix(out_expanded_ids.begin(),
+                                         out_expanded_ids.begin() + static_cast<ptrdiff_t>(first_vision_idx));
+        if (!has_multimodal_history_ && !history_tokens_.empty() && history_tokens_.size() <= first_vision_idx &&
+            std::equal(history_tokens_.begin(), history_tokens_.end(), text_prefix.begin())) {
+            start_off = history_tokens_.size();
+            out_cached_tokens = static_cast<uint32_t>(start_off);
+            radix_cache_.record_hit(out_cached_tokens);
+        } else if (PrefixCheckpoint* best = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true)) {
+            if (!restore_checkpoint_entry(*best, err)) return false;
+            start_off = best->tokens.size();
+            out_cached_tokens = static_cast<uint32_t>(start_off);
+            radix_cache_.record_hit(out_cached_tokens);
+        } else {
+            radix_cache_.record_miss();
+            if (!reset(err)) return false;
+            if (sys_prefix_hint >= 8u && sys_prefix_hint <= first_vision_idx) {
+                if (!forward_batch(out_expanded_ids.data(), sys_prefix_hint, /*compute_last_logits=*/false,
+                                   err, cancel, out_cancelled)) {
+                    return false;
+                }
+                if (!save_checkpoint_entry(err)) return false;
+                start_off = sys_prefix_hint;
+            }
+        }
+    } else {
+        radix_cache_.record_miss();
+        if (!reset(err)) return false;
+    }
+
+    const uint32_t rem = static_cast<uint32_t>(out_expanded_ids.size() - start_off);
+    return forward_multimodal_batch(out_expanded_ids.data() + start_off, rem,
+                                    vbatch.embeddings_bf16.data(), vbatch.total_tokens,
+                                    full_pos3d, rope_delta, /*compute_last_logits=*/true,
+                                    err, cancel, out_cancelled);
 }
 
 bool Qwen4Engine::copy_logits_to_host(std::vector<float>& out_logits, std::string& err) {

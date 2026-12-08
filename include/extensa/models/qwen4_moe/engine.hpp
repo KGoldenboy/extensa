@@ -4,6 +4,7 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/vk_igpu_nvfp4.hpp"
@@ -164,6 +165,34 @@ public:
                         CancelCheck cancel = {},
                         bool* out_cancelled = nullptr);
 
+    // Multimodal vision support (on-demand host RAM weights + borrowed-VRAM GPU ViT, 0 VRAM cost for text-only).
+    bool has_vision() const { return vision_.is_available(); }
+    const VisionConfig& vision_config() const { return vision_.config(); }
+
+    bool encode_images(const std::vector<PreprocessedImage>& images,
+                       VisionEmbeddingBatch& out,
+                       std::string& err);
+
+    bool forward_multimodal_batch(const int32_t* token_ids,
+                                  uint32_t count,
+                                  const uint16_t* vision_embs_bf16,
+                                  uint32_t vision_emb_count,
+                                  const std::vector<RopePos3D>& full_pos3d,
+                                  int32_t rope_delta_after,
+                                  bool compute_last_logits,
+                                  std::string& err,
+                                  CancelCheck cancel = {},
+                                  bool* out_cancelled = nullptr);
+
+    bool prefill_multimodal_cached(const std::vector<int32_t>& unexpanded_prompt_ids,
+                                   const std::vector<RgbImage>& images,
+                                   std::vector<int32_t>& out_expanded_ids,
+                                   uint32_t& out_cached_tokens,
+                                   std::string& err,
+                                   uint32_t sys_prefix_hint = 0,
+                                   CancelCheck cancel = {},
+                                   bool* out_cancelled = nullptr);
+
     // Snapshot / restore recurrent state (~63 MiB) to host RAM for instant system-prompt reuse.
     bool save_checkpoint(std::string& err);
     bool restore_checkpoint(std::string& err);
@@ -232,13 +261,21 @@ private:
                        int32_t* verify_topk_ids_dev = nullptr,
                        float* verify_topk_vals_dev = nullptr,
                        uint32_t verify_topk_k = 0,
-                       uint32_t branch_split = 0u);
+                       uint32_t branch_split = 0u,
+                       const uint16_t* vision_embs_bf16 = nullptr,
+                       uint32_t* vision_cursor = nullptr,
+                       uint32_t vision_emb_count = 0u,
+                       const int32_t* d_mrope_pos3d_all = nullptr);
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,
                              std::string& err,
                              CancelCheck cancel = {},
-                             bool* out_cancelled = nullptr);
+                             bool* out_cancelled = nullptr,
+                             const uint16_t* vision_embs_bf16 = nullptr,
+                             uint32_t* vision_cursor = nullptr,
+                             uint32_t vision_emb_count = 0u,
+                             const int32_t* d_mrope_pos3d_all = nullptr);
     bool rollback_verify_state(uint32_t accepted,
                                int32_t base_pos,
                                int32_t base_prev1,
@@ -249,8 +286,11 @@ private:
 
     Qwen4Weights* w_{nullptr};
     DFlash2Drafter* drafter_{nullptr};
+    Qwen4VisionEncoder vision_;
     uint32_t max_ctx_{4096};
     int32_t pos_{0};
+    int32_t rope_delta_{0};
+    bool has_multimodal_history_{false};
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
     std::vector<int32_t> history_tokens_;

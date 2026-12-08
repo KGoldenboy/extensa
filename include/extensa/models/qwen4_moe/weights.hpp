@@ -90,6 +90,7 @@ struct LayerWeights {
 };
 
 struct Qwen4Weights {
+    std::string model_dir;
     Qwen4Config config;
     VramArena dense_vram;
     VramArena expert_cache_vram;

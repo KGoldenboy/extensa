@@ -956,7 +956,8 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
                                             uint32_t n_rot,
                                             float eps,
                                             float theta_scale,
-                                            QsaKvView kv) {
+                                            QsaKvView kv,
+                                            int32_t rope_delta) {
     const uint32_t bid = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     __shared__ float buf[256];
@@ -985,7 +986,7 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
             const uint32_t pair = (tid < half_rot) ? tid : (tid - half_rot);
-            const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
+            const float angle = static_cast<float>(pos + rope_delta) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
             sincosf(angle, &s_ang, &c_ang);
             const float a = buf[pair];
@@ -1042,7 +1043,9 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
                                                    float eps,
                                                    float theta_scale,
                                                    QsaKvView kv,
-                                                   uint32_t branch_split) {
+                                                   uint32_t branch_split,
+                                                   int32_t rope_delta,
+                                                   const int32_t* __restrict__ mrope_pos_3d_all) {
     const uint32_t bid = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -1080,7 +1083,10 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
             const uint32_t pair = (tid < half_rot) ? tid : (tid - half_rot);
-            const float angle = static_cast<float>(rope_pos) * qsa_rope_inv_freq(pair, theta_scale);
+            const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                       ? mrope_pos_3d_all[static_cast<size_t>(rope_pos) * 3u + (pair % 3u)]
+                                       : (rope_pos + rope_delta);
+            const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
             sincosf(angle, &s_ang, &c_ang);
             const float a = buf[pair];
@@ -1136,7 +1142,9 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    uint64_t idx_tail_small_off_bytes,
                                                    QsaKvView kv,
                                                    uint32_t branch_split,
-                                                   float* __restrict__ save_k_raw) {
+                                                   float* __restrict__ save_k_raw,
+                                                   int32_t rope_delta,
+                                                   const int32_t* __restrict__ mrope_pos_3d_all) {
     const uint32_t d = threadIdx.x;
     if (d >= idx_dim) return;
     float t0 = tail[d];
@@ -1168,11 +1176,14 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
             __syncthreads();
 
             const uint32_t b = static_cast<uint32_t>(pos) >> 2;
-            const uint32_t rope_pos = b << 2;
+            const uint32_t grp_start = b << 2;
             float y = normed[d];
             if (d < n_rot) {
                 const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                const float angle = static_cast<float>(rope_pos) * qsa_rope_inv_freq(pair, theta_scale);
+                const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                           ? mrope_pos_3d_all[static_cast<size_t>(grp_start) * 3u + (pair % 3u)]
+                                           : (static_cast<int32_t>(grp_start) + rope_delta);
+                const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                 float s_ang, c_ang;
                 sincosf(angle, &s_ang, &c_ang);
                 const float a = normed[pair];
@@ -1255,7 +1266,8 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
                                             uint32_t n_rot,
                                             float eps,
                                             float theta_scale,
-                                            QsaKvView kv) {
+                                            QsaKvView kv,
+                                            int32_t rope_delta) {
     const uint32_t d = threadIdx.x;
     if (d >= idx_dim) return;
     const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
@@ -1280,7 +1292,7 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
     __syncthreads();
 
     const uint32_t b = static_cast<uint32_t>(pos) >> 2;
-    const uint32_t rope_pos = b << 2;
+    const int32_t rope_pos = static_cast<int32_t>(b << 2) + rope_delta;
     float y = normed[d];
     const uint32_t half_rot = n_rot >> 1;
     if (d < n_rot) {
@@ -1343,7 +1355,9 @@ __global__ void qsa_indexer_prep_q_kernel(const float* __restrict__ q_raw,
                                           uint32_t idx_dim,
                                           uint32_t n_rot,
                                           float eps,
-                                          float theta_scale) {
+                                          float theta_scale,
+                                          int32_t rope_delta,
+                                          const int32_t* __restrict__ mrope_pos_3d_all) {
     const uint32_t h = blockIdx.x;
     const uint32_t d = threadIdx.x;
     const float x = q_raw[static_cast<size_t>(h) * idx_dim + d];
@@ -1365,7 +1379,10 @@ __global__ void qsa_indexer_prep_q_kernel(const float* __restrict__ q_raw,
     const uint32_t half_rot = n_rot >> 1;
     if (d < n_rot) {
         const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-        const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
+        const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                   ? mrope_pos_3d_all[static_cast<size_t>(pos) * 3u + (pair % 3u)]
+                                   : (pos + rope_delta);
+        const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
         float s_ang, c_ang;
         sincosf(angle, &s_ang, &c_ang);
         const float a = normed[pair];
@@ -1584,7 +1601,9 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                                                       float eps,
                                                       float theta_scale,
                                                       QsaKvView kv,
-                                                      uint32_t branch_split) {
+                                                      uint32_t branch_split,
+                                                      int32_t rope_delta,
+                                                      const int32_t* __restrict__ mrope_pos_3d_all) {
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1622,7 +1641,10 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                 float y = s_norm[half_blk][d];
                 if (d < n_rot) {
                     const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                    const float angle = static_cast<float>(cur_pos) * qsa_rope_inv_freq(pair, theta_scale);
+                    const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                               ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
+                                               : (cur_pos + rope_delta);
+                    const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                     float s_ang, c_ang;
                     sincosf(angle, &s_ang, &c_ang);
                     const float a = s_norm[half_blk][pair];
@@ -1753,7 +1775,9 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
                                                  uint32_t n_rot,
                                                  float eps,
                                                  float theta_scale,
-                                                 QsaKvView kv) {
+                                                 QsaKvView kv,
+                                                 int32_t rope_delta,
+                                                 const int32_t* __restrict__ mrope_pos_3d_all) {
     const uint32_t step = blockIdx.x;
     const int32_t cur_pos = base_pos + static_cast<int32_t>(step);
     const uint32_t seq_len = static_cast<uint32_t>(cur_pos + 1);
@@ -1794,7 +1818,10 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
             float y = s_norm[half_blk][d];
             if (d < n_rot) {
                 const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                const float angle = static_cast<float>(cur_pos) * qsa_rope_inv_freq(pair, theta_scale);
+                const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                           ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
+                                           : (cur_pos + rope_delta);
+                const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                 float s_ang, c_ang;
                 sincosf(angle, &s_ang, &c_ang);
                 const float a = s_norm[half_blk][pair];
@@ -3420,23 +3447,25 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev, const float* k_in_dev, const 
                           int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev,
                           int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev, int32_t pos,
                           uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
-                          float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
+                          float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
+                          int32_t rope_delta) {
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_kernel<<<h_q + 2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv);
+        pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, rope_delta);
     return check_launch("qsa_prep_qkv_rope_i8", err);
 }
 
 bool qsa_indexer_append_k(const float* idx_k_raw_dev, const float* idx_k_ln_dev,
                           float* idx_tail_3x128_dev, float* idx_pooled_k_dev,
                           int32_t pos, uint32_t idx_dim, uint32_t n_rot,
-                          float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
+                          float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
+                          int32_t rope_delta) {
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_k_raw_dev, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
-        pos, idx_dim, n_rot, eps, theta_scale, kv);
+        pos, idx_dim, n_rot, eps, theta_scale, kv, rope_delta);
     return check_launch("qsa_indexer_append_k", err);
 }
 
@@ -3444,13 +3473,15 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
                         const float* idx_pooled_k_dev, float* block_scores_dev,
                         int32_t* out_cells_dev, int32_t pos, int32_t budget,
                         uint32_t idx_heads, uint32_t idx_dim, uint32_t n_rot,
-                        float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
+                        float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
+                        int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
     // Stage 6B: Route single-token sparse decode through the fast tiled + radix-compact path!
     if (idx_heads <= 4u && idx_dim == 128u && pos + 1 > budget) {
         const uint32_t n_blocks = static_cast<uint32_t>(pos + 1) >> 2;
         return qsa_indexer_select_window(idx_q_raw_dev, idx_heads * idx_dim, idx_q_ln_dev, idx_pooled_k_dev,
                                          block_scores_dev, n_blocks + 16u, out_cells_dev, pos, 1u, budget,
-                                         idx_heads, idx_dim, n_rot, eps, rope_theta, stream, err, kv);
+                                         idx_heads, idx_dim, n_rot, eps, rope_theta, stream, err, kv, 0u,
+                                         rope_delta, mrope_pos_3d_all_dev);
     }
     const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
     const uint32_t n_blocks = seq_len >> 2;
@@ -3461,7 +3492,8 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
 
     float* q_rot_dev = block_scores_dev + ((n_blocks + 63u) & ~63u);
     qsa_indexer_prep_q_kernel<<<idx_heads, idx_dim, 0, cs>>>(
-        idx_q_raw_dev, idx_q_ln_dev, q_rot_dev, pos, idx_dim, n_rot, eps, theta_scale);
+        idx_q_raw_dev, idx_q_ln_dev, q_rot_dev, pos, idx_dim, n_rot, eps, theta_scale,
+        rope_delta, mrope_pos_3d_all_dev);
     if (!check_launch("qsa_indexer_prep_q", err)) return false;
 
     qsa_indexer_score_kernel<<<n_blocks, 128u, 0, cs>>>(
@@ -3492,13 +3524,15 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
                                  int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
                                  uint32_t head_dim, uint32_t n_rot, float eps, double rope_theta,
-                                 void* stream, std::string& err, QsaKvView kv, uint32_t branch_split) {
+                                 void* stream, std::string& err, QsaKvView kv, uint32_t branch_split,
+                                 int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_window_kernel<<<dim3(h_q + 2u * h_kv, batch), head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split);
+        base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,
+        rope_delta, mrope_pos_3d_all_dev);
     return check_launch("qsa_prep_qkv_rope_i8_window", err);
 }
 
@@ -3508,13 +3542,15 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  float eps, double rope_theta, uint8_t* snap_base_dev,
                                  uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes,
                                  void* stream, std::string& err, QsaKvView kv,
-                                 uint32_t branch_split, float* save_k_raw_dev) {
+                                 uint32_t branch_split, float* save_k_raw_dev,
+                                 int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_window_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
         base_pos, batch, idx_dim, n_rot, eps, theta_scale,
-        snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv, branch_split, save_k_raw_dev);
+        snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv, branch_split, save_k_raw_dev,
+        rope_delta, mrope_pos_3d_all_dev);
     return check_launch("qsa_indexer_append_k_window", err);
 }
 
@@ -3555,7 +3591,9 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                void* stream,
                                std::string& err,
                                QsaKvView kv,
-                               uint32_t branch_split) {
+                               uint32_t branch_split,
+                               int32_t rope_delta,
+                               const int32_t* mrope_pos_3d_all_dev) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
@@ -3567,7 +3605,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
             qsa_indexer_score_tiled_window_kernel<<<n_tiles, 256u, 0, cs>>>(
                 idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
                 block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
-                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split);
+                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
+                rope_delta, mrope_pos_3d_all_dev);
             if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
             qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
                 block_scores_batch_dev, scores_stride,
@@ -3580,7 +3619,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
     qsa_indexer_select_window_kernel<<<batch, 256u, 0, cs>>>(
         idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
         block_scores_batch_dev, scores_stride, out_cells_batch_dev,
-        base_pos, budget, idx_heads, idx_dim, n_rot, eps, theta_scale, kv);
+        base_pos, budget, idx_heads, idx_dim, n_rot, eps, theta_scale, kv,
+        rope_delta, mrope_pos_3d_all_dev);
     return check_launch("qsa_indexer_select_window", err);
 }
 

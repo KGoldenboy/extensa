@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/json.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
@@ -96,6 +97,13 @@ bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);
 
 // Non-blocking peer disconnect check using poll/WSAPoll + non-blocking MSG_PEEK.
 bool is_client_disconnected(socket_t fd);
+
+// Parse an OpenAI message `content` array (supporting `{"type":"text",...}` and `{"type":"image_url",...}`
+// with `data:image/...;base64,...` URIs) into ordered ChatMessage parts and decoded RGB images.
+bool parse_openai_content_array(const json::Value& content_arr,
+                                tokenizer::ChatMessage& out_msg,
+                                std::vector<models::qwen4_moe::RgbImage>& out_images,
+                                std::string& err);
 
 // Blocking OpenAI + Anthropic-compatible HTTP/1.1 + SSE server
 // (/health, /metrics, /v1/models, /v1/chat/completions, /v1/messages).

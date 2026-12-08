@@ -1,6 +1,7 @@
 #include "extensa/server/anthropic_protocol.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <limits>
 #include <unordered_set>
@@ -108,6 +109,53 @@ bool extract_tool_result_content(const json::Value* content, std::string& out, s
     }
     err_msg = "tool_result.content must be a string or an array of content blocks";
     return false;
+}
+
+bool decode_anthropic_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err_msg) {
+    static const auto kTab = []() {
+        std::array<int8_t, 256> t;
+        t.fill(-1);
+        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'A');
+        for (int c = 'a'; c <= 'z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'a' + 26);
+        for (int c = '0'; c <= '9'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - '0' + 52);
+        t[static_cast<size_t>('+')] = 62;
+        t[static_cast<size_t>('/')] = 63;
+        t[static_cast<size_t>('-')] = 62;
+        t[static_cast<size_t>('_')] = 63;
+        return t;
+    }();
+    out.clear();
+    out.reserve((b64.size() * 3u) / 4u);
+    uint32_t acc = 0;
+    int bits = 0;
+    bool saw_pad = false;
+    for (unsigned char ch : b64) {
+        if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') continue;
+        if (ch == '=') {
+            saw_pad = true;
+            continue;
+        }
+        if (saw_pad) {
+            err_msg = "image.source.data contains non-padding characters after '='";
+            return false;
+        }
+        const int8_t val = kTab[ch];
+        if (val < 0) {
+            err_msg = "image.source.data contains invalid base64 character";
+            return false;
+        }
+        acc = (acc << 6) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    if (out.empty()) {
+        err_msg = "image.source.data decoded to 0 bytes";
+        return false;
+    }
+    return true;
 }
 
 std::string format_usage_full(const AnthropicUsage& u) {
@@ -357,12 +405,14 @@ bool parse_anthropic_messages_request(std::string_view body,
             }
             out.messages.push_back(std::move(cm));
         } else {
-            // role == "user": may contain tool_result blocks mixed with text blocks.
+            // role == "user": may contain tool_result, text, and image blocks.
             // Emit role="tool" messages first (preserving consecutive run for tool_call_id matching),
-            // followed by any user text message.
+            // followed by any user text/image message.
             std::vector<tokenizer::ChatMessage> tool_msgs;
             std::string user_text;
+            std::vector<tokenizer::ContentPart> user_parts;
             bool has_user_text = false;
+            bool has_user_image = false;
             for (const auto& blk : cv->as_array()) {
                 if (!blk.is_object()) return fail(err_type, err_msg, "content block must be an object");
                 const auto* btv = blk.get("type");
@@ -391,6 +441,33 @@ bool parse_anthropic_messages_request(std::string_view body,
                     }
                     user_text += tv->as_string();
                     has_user_text = true;
+                    user_parts.push_back({tokenizer::ContentPart::Kind::Text, tv->as_string()});
+                } else if (btype == "image") {
+                    const auto* src = blk.get("source");
+                    if (!src || !src->is_object()) {
+                        return fail(err_type, err_msg, "image block requires object source");
+                    }
+                    const auto* st = src->get("type");
+                    if (!st || !st->is_string() || st->as_string() != "base64") {
+                        return fail(err_type, err_msg, "image.source.type must be \"base64\"");
+                    }
+                    const auto* mt_v = src->get("media_type");
+                    if (!mt_v || !mt_v->is_string() || mt_v->as_string().empty()) {
+                        return fail(err_type, err_msg, "image.source.media_type must be a non-empty string");
+                    }
+                    const auto* dv = src->get("data");
+                    if (!dv || !dv->is_string() || dv->as_string().empty()) {
+                        return fail(err_type, err_msg, "image.source.data must be a non-empty base64 string");
+                    }
+                    AnthropicImageBlock ib;
+                    ib.media_type = mt_v->as_string();
+                    std::string b64_err;
+                    if (!decode_anthropic_base64(dv->as_string(), ib.bytes, b64_err)) {
+                        return fail(err_type, err_msg, b64_err);
+                    }
+                    out.images.push_back(std::move(ib));
+                    user_parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
+                    has_user_image = true;
                 } else {
                     return fail(err_type, err_msg, "unsupported user content block type: " + btype);
                 }
@@ -398,10 +475,13 @@ bool parse_anthropic_messages_request(std::string_view body,
             for (auto& tm : tool_msgs) {
                 out.messages.push_back(std::move(tm));
             }
-            if (has_user_text || tool_msgs.empty()) {
+            if (has_user_text || has_user_image || tool_msgs.empty()) {
                 tokenizer::ChatMessage um;
                 um.role = "user";
                 um.content = std::move(user_text);
+                if (has_user_image) {
+                    um.parts = std::move(user_parts);
+                }
                 out.messages.push_back(std::move(um));
             }
         }

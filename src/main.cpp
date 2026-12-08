@@ -4,6 +4,7 @@
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -27,10 +28,10 @@ void print_usage() {
         "  extensa inspect   <model_dir> [--ctx N]\n"
         "  extensa tokenize  <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
         "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n"
-        "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--dflash <dflash_dir>]\n"
-        "                      [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
-        "                      [--effort xhigh|high|low|off] [--ctx N] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
-        "                      [--json-object | --json-schema PATH]\n"
+        "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
+        "                      [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N]\n"
+        "                      [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off] [--ctx N] [--vram-headroom MiB]\n"
+        "                      [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile] [--json-object | --json-schema PATH]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N] [--ple-cache-mb N]\n"
         "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
         "                    [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
@@ -73,6 +74,14 @@ int cmd_inspect(const std::string& model_dir, uint32_t ctx_tokens) {
     std::printf("Safetensors:     %zu shards, %zu tensors, %.2f GiB total\n",
                 ar.shards().size(), ar.tensors().size(),
                 static_cast<double>(ar.total_tensor_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    VisionConfig vcfg;
+    std::string verr;
+    if (load_vision_config(model_dir, vcfg, verr) && vcfg.has_vision) {
+        std::printf("Vision Tower:    ViT depth=%u, H=%u (%u heads), MLP=%u, patch=%ux%ux%u, merge=%u -> %u (on-demand)\n",
+                    vcfg.depth, vcfg.hidden_size, vcfg.num_heads, vcfg.intermediate_size,
+                    vcfg.temporal_patch_size, vcfg.patch_size, vcfg.patch_size,
+                    vcfg.spatial_merge_size, vcfg.out_hidden_size);
+    }
 
     auto plan = compute_memory_plan(cfg, dev, ctx_tokens, /*fp8_dense=*/true, /*q4_kv=*/true);
     print_memory_plan(plan, dev);
@@ -186,6 +195,7 @@ int cmd_generate(const std::string& model_dir,
                  const std::string& expert_profile,
                  const std::string& prompt,
                  const std::vector<int32_t>& pretokenized_ids,
+                 const std::vector<std::string>& image_paths,
                  const std::string& effort,
                  uint32_t ctx_tokens,
                  uint32_t max_tokens,
@@ -217,13 +227,37 @@ int cmd_generate(const std::string& model_dir,
         return 1;
     }
 
+    std::vector<RgbImage> images;
+    images.reserve(image_paths.size());
+    for (const auto& ip : image_paths) {
+        RgbImage im;
+        if (!decode_image_file(ip, im, err)) {
+            std::fprintf(stderr, "image error (%s): %s\n", ip.c_str(), err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[extensa] loaded image %s (%ux%u RGB)\n", ip.c_str(), im.width, im.height);
+        images.push_back(std::move(im));
+    }
+
     std::vector<int32_t> prompt_ids;
     if (!pretokenized_ids.empty()) {
         prompt_ids = pretokenized_ids;
     } else if (raw_prompt) {
         prompt_ids = tok.encode(prompt, /*allow_special=*/true);
     } else {
-        std::vector<tokenizer::ChatMessage> msgs = {{"user", prompt, ""}};
+        tokenizer::ChatMessage um;
+        um.role = "user";
+        um.content = prompt;
+        if (!images.empty()) {
+            for (size_t i = 0; i < images.size(); ++i) {
+                um.parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
+            }
+            if (!prompt.empty()) {
+                um.parts.push_back({tokenizer::ContentPart::Kind::Text, prompt});
+            }
+        }
+        std::vector<tokenizer::ChatMessage> msgs;
+        msgs.push_back(std::move(um));
         tokenizer::ChatOptions opts;
         opts.reasoning_effort = effort;
         prompt_ids = tok.encode_chat(msgs, opts);
@@ -270,18 +304,29 @@ int cmd_generate(const std::string& model_dir,
                  w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
                  warm_loaded, warm_sec, eng.has_drafter() ? " [DFlash2 ON]" : "");
 
-    // Batched prefill prompt tokens (cuBLAS Tensor Cores + DFlash2 tap commit)
+    // Batched prefill prompt tokens (with on-demand GPU vision encoding when --image is given)
     eng.reset_stats();
     eng.set_profile(profile);
     const auto t_pf0 = std::chrono::steady_clock::now();
-    if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
-        std::fprintf(stderr, "prefill error: %s\n", err.c_str());
-        return 1;
+    size_t prefill_tok_count = prompt_ids.size();
+    if (!images.empty()) {
+        std::vector<int32_t> expanded_ids;
+        uint32_t cached_toks = 0;
+        if (!eng.prefill_multimodal_cached(prompt_ids, images, expanded_ids, cached_toks, err)) {
+            std::fprintf(stderr, "multimodal prefill error: %s\n", err.c_str());
+            return 1;
+        }
+        prefill_tok_count = expanded_ids.size();
+    } else {
+        if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
+            std::fprintf(stderr, "prefill error: %s\n", err.c_str());
+            return 1;
+        }
     }
     const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
     const auto pf_stats = eng.stats();
     std::fprintf(stderr, "[extensa] prefill: %zu tok in %.2fs (%.1f tok/s, cache hit %.1f%%)\n",
-                 prompt_ids.size(), pf_sec, prompt_ids.size() / std::max(pf_sec, 1e-6),
+                 prefill_tok_count, pf_sec, prefill_tok_count / std::max(pf_sec, 1e-6),
                  100.0 * pf_stats.expert_cache_hits /
                      std::max<uint64_t>(1, pf_stats.expert_cache_hits + pf_stats.expert_cache_misses));
 
@@ -706,6 +751,7 @@ int main(int argc, char** argv) {
     std::string prompt;
     std::string prompt_file;
     std::string prompt_ids_file;
+    std::vector<std::string> image_paths;
     std::string out_path;
     std::string dflash_dir;
     uint32_t spec_window = 8;
@@ -734,6 +780,8 @@ int main(int argc, char** argv) {
             prompt_file = argv[++i];
         } else if (a == "--prompt-ids-file" && i + 1 < argc) {
             prompt_ids_file = argv[++i];
+        } else if (a == "--image" && i + 1 < argc) {
+            image_paths.push_back(argv[++i]);
         } else if (a == "--out" && i + 1 < argc) {
             out_path = argv[++i];
         } else if (a == "--dflash" && i + 1 < argc) {
@@ -832,12 +880,12 @@ int main(int argc, char** argv) {
     }
     if (cmd == "load-test") return cmd_load_test(model_dir, ctx_tokens, direct_ple);
     if (cmd == "generate") {
-        if (prompt.empty() && pretokenized_ids.empty()) {
-            std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, or --prompt-ids-file PATH\n");
+        if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
+            std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
             return 2;
         }
-        return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids, effort,
-                            ctx_tokens, max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple,
+        return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids, image_paths,
+                            effort, ctx_tokens, max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple,
                             raw_prompt, profile, vram_headroom_mib, ple_cache_mb, json_object_mode, json_schema_file);
     }
     if (cmd == "dump-logits") {

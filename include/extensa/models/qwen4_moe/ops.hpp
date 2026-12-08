@@ -330,7 +330,8 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev,
                           double rope_theta,
                           void* stream,
                           std::string& err,
-                          QsaKvView kv = {});
+                          QsaKvView kv = {},
+                          int32_t rope_delta = 0);
 
 // QSA MQA Indexer key append: pools every 4 raw indexer keys [128] -> mean -> RMSNorm -> RoPE(4*b) -> pooled_k[b, 128].
 bool qsa_indexer_append_k(const float* idx_k_raw_dev,
@@ -344,7 +345,8 @@ bool qsa_indexer_append_k(const float* idx_k_raw_dev,
                           double rope_theta,
                           void* stream,
                           std::string& err,
-                          QsaKvView kv = {});
+                          QsaKvView kv = {},
+                          int32_t rope_delta = 0);
 
 // QSA MQA Indexer score & select top-K blocks when seq_len > budget (2048):
 //   Normalizes idx_q [4, 128] + RoPE(pos), computes ReLU-sum block scores over all n_blocks = seq_len / 4,
@@ -363,7 +365,9 @@ bool qsa_indexer_select(const float* idx_q_raw_dev,
                         double rope_theta,
                         void* stream,
                         std::string& err,
-                        QsaKvView kv = {});
+                        QsaKvView kv = {},
+                        int32_t rope_delta = 0,
+                        const int32_t* mrope_pos_3d_all_dev = nullptr);
 
 // Exact causal GQA decode over INT8 KV cache + fused sigmoid output gate from q_full[h, 1, d].
 // If selected_cells_dev == nullptr, attends to all cells [0, seq_len).
@@ -406,7 +410,9 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  void* stream,
                                  std::string& err,
                                  QsaKvView kv = {},
-                                 uint32_t branch_split = 0u);
+                                 uint32_t branch_split = 0u,
+                                 int32_t rope_delta = 0,
+                                 const int32_t* mrope_pos_3d_all_dev = nullptr);
 
 // Batched QSA MQA Indexer key append across `batch` tokens in ONE launch (+ inline verify idx_tail snapshot!).
 // When branch_split > 0, only tokens [0..branch_split-1] write into pooled_k/tail during verify, while
@@ -430,7 +436,9 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  std::string& err,
                                  QsaKvView kv = {},
                                  uint32_t branch_split = 0u,
-                                 float* save_k_raw_dev = nullptr);
+                                 float* save_k_raw_dev = nullptr,
+                                 int32_t rope_delta = 0,
+                                 const int32_t* mrope_pos_3d_all_dev = nullptr);
 
 // Compact winning Branch B INT8 K/V + scales from physical slots [base_pos + branch_b_start + k] down to
 // [base_pos + 1 + k] (k = 0..n_move-1) for one QSA layer (1 launch, <2 us!).
@@ -468,7 +476,9 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                void* stream,
                                std::string& err,
                                QsaKvView kv = {},
-                               uint32_t branch_split = 0u);
+                               uint32_t branch_split = 0u,
+                               int32_t rope_delta = 0,
+                               const int32_t* mrope_pos_3d_all_dev = nullptr);
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
 // Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!

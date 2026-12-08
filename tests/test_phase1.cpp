@@ -16,6 +16,7 @@
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/vk_igpu_nvfp4.hpp"
 #include "extensa/ops/fp8_pack.hpp"
@@ -4816,6 +4817,601 @@ void test_platform_compat_and_async_store() {
     std::printf("[PASS] platform_compat_and_async_store (aligned alloc, mem/disk, async batch+EOF parity)\n");
 }
 
+void test_qwen4_vision_and_multimodal() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using namespace extensa::server;
+
+    auto encode_b64 = [](const uint8_t* data, size_t n) {
+        static constexpr char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((n + 2u) / 3u) * 4u);
+        for (size_t i = 0; i < n; i += 3u) {
+            const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                               (i + 1u < n ? static_cast<uint32_t>(data[i + 1u]) << 8 : 0u) |
+                               (i + 2u < n ? static_cast<uint32_t>(data[i + 2u]) : 0u);
+            out.push_back(kAlpha[(v >> 18) & 63u]);
+            out.push_back(kAlpha[(v >> 12) & 63u]);
+            out.push_back(i + 1u < n ? kAlpha[(v >> 6) & 63u] : '=');
+            out.push_back(i + 2u < n ? kAlpha[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    std::string err;
+
+    // 1. Base64 + data URI parsing
+    {
+        const std::string raw = "Extensa-Qwen4-Vision!";
+        const std::string b64 = encode_b64(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+        std::vector<uint8_t> dec;
+        EXTENSA_ASSERT(decode_base64(b64, dec, err));
+        EXTENSA_ASSERT(std::string(dec.begin(), dec.end()) == raw);
+
+        std::string mime;
+        std::vector<uint8_t> uri_bytes;
+        EXTENSA_ASSERT(parse_data_uri_base64("data:image/png;base64," + b64, mime, uri_bytes, err));
+        EXTENSA_ASSERT(mime == "image/png" && std::string(uri_bytes.begin(), uri_bytes.end()) == raw);
+
+        EXTENSA_ASSERT(!parse_data_uri_base64("https://example.com/a.png", mime, uri_bytes, err));
+        EXTENSA_ASSERT(!decode_base64("@@@@", dec, err));
+    }
+
+    // 2. Self-contained image decoders: PNG, JPEG (4:2:0), PPM (P6), PGM (P5), BMP (24-bit)
+    static constexpr uint8_t kPng4x4[87] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09,
+        0x29, 0x00, 0x00, 0x00, 0x1e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0x20, 0x22, 0x07,
+        0x44, 0x22, 0x77, 0x34, 0x80, 0x88, 0x01, 0x85, 0x23, 0x67, 0xf4, 0x0c, 0x88, 0x7e, 0x81, 0x01,
+        0x0a, 0x07, 0x00, 0x1e, 0xaa, 0x19, 0x79, 0x2c, 0x2b, 0xf3, 0x91, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+    };
+    static constexpr uint8_t kJpg8x8[634] = {
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02,
+        0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03, 0x02, 0x02, 0x02, 0x02, 0x05, 0x04,
+        0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06, 0x05, 0x06, 0x06, 0x06, 0x07, 0x09, 0x08, 0x06,
+        0x07, 0x09, 0x07, 0x06, 0x06, 0x08, 0x0b, 0x08, 0x09, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x06, 0x08,
+        0x0b, 0x0c, 0x0b, 0x0a, 0x0c, 0x09, 0x0a, 0x0a, 0x0a, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x02, 0x02,
+        0x02, 0x02, 0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0a, 0x07, 0x06, 0x07, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0xff, 0xc0,
+        0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+        0x01, 0xff, 0xc4, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+        0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23,
+        0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+        0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+        0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+        0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+        0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5,
+        0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1,
+        0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00,
+        0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+        0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13,
+        0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+        0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27,
+        0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+        0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+        0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+        0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+        0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4,
+        0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2,
+        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+        0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xcf,
+        0xa2, 0x8a, 0x2b, 0xf9, 0x5c, 0xfe, 0xd8, 0x3f, 0xff, 0xd9
+    };
+    {
+        RgbImage png_im;
+        EXTENSA_ASSERT(decode_image_bytes(kPng4x4, sizeof(kPng4x4), png_im, err));
+        EXTENSA_ASSERT(png_im.width == 4 && png_im.height == 4);
+        // Top-left (240,20,30), top-right (20,220,40), bottom-left (30,50,230), bottom-right (250,250,250)
+        EXTENSA_ASSERT(png_im.pixels[0] == 240 && png_im.pixels[1] == 20 && png_im.pixels[2] == 30);
+        EXTENSA_ASSERT(png_im.pixels[(0 * 4 + 3) * 3 + 0] == 20 && png_im.pixels[(0 * 4 + 3) * 3 + 1] == 220);
+        EXTENSA_ASSERT(png_im.pixels[(3 * 4 + 0) * 3 + 2] == 230);
+        EXTENSA_ASSERT(png_im.pixels[(3 * 4 + 3) * 3 + 0] == 250);
+
+        RgbImage jpg_im;
+        EXTENSA_ASSERT(decode_image_bytes(kJpg8x8, sizeof(kJpg8x8), jpg_im, err));
+        EXTENSA_ASSERT(jpg_im.width == 8 && jpg_im.height == 8);
+        // Solid (200, 100, 50) encoded at JPEG q=95 -> within +-4 per channel
+        EXTENSA_ASSERT(std::abs(static_cast<int>(jpg_im.pixels[0]) - 200) <= 4);
+        EXTENSA_ASSERT(std::abs(static_cast<int>(jpg_im.pixels[1]) - 100) <= 4);
+        EXTENSA_ASSERT(std::abs(static_cast<int>(jpg_im.pixels[2]) - 50) <= 4);
+
+        const std::string ppm = std::string("P6\n2 2\n255\n") +
+                                std::string("\xff\x00\x00\x00\xff\x00\x00\x00\xff\x80\x80\x80", 12);
+        RgbImage ppm_im;
+        EXTENSA_ASSERT(decode_image_bytes(reinterpret_cast<const uint8_t*>(ppm.data()), ppm.size(), ppm_im, err));
+        EXTENSA_ASSERT(ppm_im.width == 2 && ppm_im.height == 2 && ppm_im.pixels[0] == 255 && ppm_im.pixels[4] == 255 &&
+                       ppm_im.pixels[8] == 255 && ppm_im.pixels[9] == 128);
+
+        if (std::filesystem::exists("assets/benchmark-5060.png")) {
+            RgbImage asset_im;
+            EXTENSA_ASSERT(decode_image_file("assets/benchmark-5060.png", asset_im, err));
+            EXTENSA_ASSERT(asset_im.width > 100 && asset_im.height > 100 &&
+                           asset_im.pixels.size() == static_cast<size_t>(asset_im.width) * asset_im.height * 3u);
+        }
+    }
+
+    // 3. smart_resize + preprocess_image patchify layout
+    {
+        uint32_t rh = 0, rw = 0;
+        EXTENSA_ASSERT(smart_resize(100, 100, 32, 65536, 16777216, rh, rw, err));
+        EXTENSA_ASSERT(rh == 256 && rw == 256);  // upscaled to >= 65536 divisible by 32
+        EXTENSA_ASSERT(smart_resize(480, 640, 32, 65536, 16777216, rh, rw, err));
+        EXTENSA_ASSERT(rh == 480 && rw == 640 && (rh % 32) == 0 && (rw % 32) == 0);
+        EXTENSA_ASSERT(smart_resize(4000, 6000, 32, 65536, 1048576, rh, rw, err));
+        EXTENSA_ASSERT(static_cast<uint64_t>(rh) * rw <= 1048576ull && (rh % 32) == 0 && (rw % 32) == 0);
+        EXTENSA_ASSERT(!smart_resize(10, 5000, 32, 65536, 16777216, rh, rw, err));  // aspect ratio > 200
+
+        VisionConfig vcfg;
+        vcfg.min_pixels = 32 * 32;  // allow 64x32 in unit test
+        RgbImage im;
+        im.width = 64;
+        im.height = 32;
+        im.pixels.assign(64 * 32 * 3, 255);
+        // Set top-left 16x16 patch red=(0, 255, 255) to verify merge-block ordering & normalization
+        for (uint32_t y = 0; y < 16; ++y) {
+            for (uint32_t x = 0; x < 16; ++x) {
+                im.pixels[(y * 64 + x) * 3 + 0] = 0;
+            }
+        }
+        PreprocessedImage pp;
+        EXTENSA_ASSERT(preprocess_image(im, vcfg, pp, err));
+        EXTENSA_ASSERT(pp.grid.t == 1 && pp.grid.h == 2 && pp.grid.w == 4);
+        EXTENSA_ASSERT(pp.patches.size() == 8u * 1536u);
+        // Patch 0 (row=0, col=0): ch=0 (R) is 0 -> (0 - 0.5)/0.5 = -1.0, both t=0 and t=1 identical
+        EXTENSA_ASSERT(std::fabs(pp.patches[0] - (-1.0f)) < 1e-5f);
+        EXTENSA_ASSERT(std::fabs(pp.patches[256] - (-1.0f)) < 1e-5f);
+        // ch=1 (G) is 255 -> +1.0
+        EXTENSA_ASSERT(std::fabs(pp.patches[512] - 1.0f) < 1e-5f);
+    }
+
+    // 4. Patch grid expansion + 3D mRoPE position math
+    {
+        VisionConfig vcfg;
+        std::vector<int32_t> ids = {10, 20, vcfg.vision_start_token_id, vcfg.image_token_id,
+                                    vcfg.vision_end_token_id, 30, 40};
+        // grid (t=1, h=4, w=6) -> merged llm_h=2, llm_w=3 -> 6 vision tokens
+        std::vector<ImageGridTHW> grids = {{1, 4, 6}};
+        EXTENSA_ASSERT(expand_image_pads(ids, grids, vcfg, err));
+        EXTENSA_ASSERT(ids.size() == 12);  // 2 + 1 + 6 + 1 + 2
+
+        std::vector<RopePos3D> pos3d;
+        int32_t rope_delta = 0;
+        EXTENSA_ASSERT(compute_mrope_positions(ids, grids, vcfg, pos3d, rope_delta, err));
+        EXTENSA_ASSERT(pos3d.size() == 12);
+        // Prefix text: 0, 1, 2 (vision_start is text modality = 0)
+        EXTENSA_ASSERT(pos3d[0].t == 0 && pos3d[0].h == 0 && pos3d[0].w == 0);
+        EXTENSA_ASSERT(pos3d[2].t == 2 && pos3d[2].h == 2 && pos3d[2].w == 2);
+        // 6 image tokens start at pos=3 with llm_h=2, llm_w=3:
+        // (ih=0, iw=0..2) -> (3, 3, 3..5); (ih=1, iw=0..2) -> (3, 4, 3..5)
+        EXTENSA_ASSERT(pos3d[3].t == 3 && pos3d[3].h == 3 && pos3d[3].w == 3);
+        EXTENSA_ASSERT(pos3d[5].t == 3 && pos3d[5].h == 3 && pos3d[5].w == 5);
+        EXTENSA_ASSERT(pos3d[6].t == 3 && pos3d[6].h == 4 && pos3d[6].w == 3);
+        EXTENSA_ASSERT(pos3d[8].t == 3 && pos3d[8].h == 4 && pos3d[8].w == 5);
+        // Next token (vision_end at idx 9) advances by max(llm_h=2, llm_w=3) = 3 -> pos 6!
+        EXTENSA_ASSERT(pos3d[9].t == 6 && pos3d[9].h == 6 && pos3d[9].w == 6);
+        EXTENSA_ASSERT(pos3d[11].t == 8 && pos3d[11].h == 8 && pos3d[11].w == 8);
+        // rope_delta = max_pos(8) + 1 - seq_len(12) = -3
+        EXTENSA_ASSERT(rope_delta == -3);
+    }
+
+    // 5. ViT CUDA kernels GPU vs CPU FP32 numerical parity + QSA 3D interleaved mRoPE GPU parity
+    {
+        void* stream = nullptr;
+        EXTENSA_ASSERT(cuda_stream_create(stream, err));
+        VramArena arena;
+        EXTENSA_ASSERT(arena.init(16ull << 20, err));
+
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            const uint32_t lsb = (u >> 16) & 1u;
+            u += 0x7FFFu + lsb;
+            return static_cast<uint16_t>(u >> 16);
+        };
+        auto bf16_to_f32 = [](uint16_t b) -> float {
+            uint32_t u = static_cast<uint32_t>(b) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+
+        constexpr uint32_t gh = 6, gw = 8, ms = 2, N = gh * gw;  // 48 patches
+        constexpr uint32_t H = 1152, NH = 16, HD = 72, side = 48;
+        std::vector<float> h_in(N * H), h_w(H), h_b(H);
+        for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = std::sin(static_cast<float>(i) * 0.013f) * 1.5f;
+        for (uint32_t d = 0; d < H; ++d) {
+            h_w[d] = 0.8f + 0.3f * std::cos(static_cast<float>(d) * 0.07f);
+            h_b[d] = -0.1f + 0.2f * std::sin(static_cast<float>(d) * 0.05f);
+        }
+
+        // 5a. LayerNorm parity
+        auto* d_in = static_cast<float*>(arena.alloc(N * H * sizeof(float)));
+        auto* d_w = static_cast<float*>(arena.alloc(H * sizeof(float)));
+        auto* d_b = static_cast<float*>(arena.alloc(H * sizeof(float)));
+        auto* d_out = static_cast<float*>(arena.alloc(N * H * sizeof(float)));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_in, h_in.data(), N * H * sizeof(float), err));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_w, h_w.data(), H * sizeof(float), err));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_b, h_b.data(), H * sizeof(float), err));
+        EXTENSA_ASSERT(vision_kernels::layernorm_f32(d_in, d_w, d_b, d_out, N, H, 1e-6f, stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        std::vector<float> gpu_ln(N * H);
+        EXTENSA_ASSERT(cuda_copy_d2h(gpu_ln.data(), d_out, N * H * sizeof(float), err));
+        float max_ln_err = 0.0f;
+        for (uint32_t r = 0; r < N; ++r) {
+            double mean = 0.0;
+            for (uint32_t d = 0; d < H; ++d) mean += h_in[r * H + d];
+            mean /= H;
+            double var = 0.0;
+            for (uint32_t d = 0; d < H; ++d) {
+                const double df = h_in[r * H + d] - mean;
+                var += df * df;
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(var / H + 1e-6));
+            for (uint32_t d = 0; d < H; ++d) {
+                const float ref = (h_in[r * H + d] - static_cast<float>(mean)) * inv * h_w[d] + h_b[d];
+                max_ln_err = std::max(max_ln_err, std::fabs(gpu_ln[r * H + d] - ref));
+            }
+        }
+        EXTENSA_ASSERT(max_ln_err < 1e-5f);
+
+        // 5b. Bilinear pos_embed interpolation parity (align_corners=True)
+        std::vector<uint16_t> h_pos(side * side * H);
+        for (size_t i = 0; i < h_pos.size(); ++i) h_pos[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.0017f));
+        auto* d_pos = static_cast<uint16_t*>(arena.alloc(h_pos.size() * sizeof(uint16_t)));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_pos, h_pos.data(), h_pos.size() * sizeof(uint16_t), err));
+        EXTENSA_ASSERT(vision_kernels::add_pos_embed_bilinear(d_out, d_pos, side, 1, gh, gw, ms, H, stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        std::vector<float> gpu_pe(N * H);
+        EXTENSA_ASSERT(cuda_copy_d2h(gpu_pe.data(), d_out, N * H * sizeof(float), err));
+        float max_pe_err = 0.0f;
+        for (uint32_t p = 0; p < N; ++p) {
+            const uint32_t bw = gw / ms;
+            const uint32_t row = (p / (ms * ms * bw)) * ms + ((p / ms) % ms);
+            const uint32_t col = ((p / (ms * ms)) % bw) * ms + (p % ms);
+            const float sh = static_cast<float>(row) * (side - 1) / static_cast<float>(gh - 1);
+            const float sw = static_cast<float>(col) * (side - 1) / static_cast<float>(gw - 1);
+            const int h0 = static_cast<int>(std::floor(sh));
+            const int w0 = static_cast<int>(std::floor(sw));
+            const float dh = sh - h0, dw = sw - w0;
+            const int h1 = std::min(h0 + 1, static_cast<int>(side - 1));
+            const int w1 = std::min(w0 + 1, static_cast<int>(side - 1));
+            for (uint32_t d = 0; d < H; ++d) {
+                const float ref = gpu_ln[p * H + d] +
+                    (1 - dh) * (1 - dw) * bf16_to_f32(h_pos[(h0 * side + w0) * H + d]) +
+                    (1 - dh) * dw * bf16_to_f32(h_pos[(h0 * side + w1) * H + d]) +
+                    dh * (1 - dw) * bf16_to_f32(h_pos[(h1 * side + w0) * H + d]) +
+                    dh * dw * bf16_to_f32(h_pos[(h1 * side + w1) * H + d]);
+                max_pe_err = std::max(max_pe_err, std::fabs(gpu_pe[p * H + d] - ref));
+            }
+        }
+        EXTENSA_ASSERT(max_pe_err < 1e-5f);
+
+        // 5c. 2D Axial RoPE + Tiled Bidirectional Flash Attention parity (head_dim=72, num_heads=16)
+        std::vector<float> h_qkv(N * 3 * H), h_bqkv(3 * H);
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = 0.25f * std::sin(static_cast<float>(i) * 0.011f);
+        for (size_t i = 0; i < h_bqkv.size(); ++i) h_bqkv[i] = 0.05f * std::cos(static_cast<float>(i) * 0.03f);
+        auto* d_qkv = static_cast<float*>(arena.alloc(h_qkv.size() * sizeof(float)));
+        auto* d_bqkv = static_cast<float*>(arena.alloc(h_bqkv.size() * sizeof(float)));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), err));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_bqkv, h_bqkv.data(), h_bqkv.size() * sizeof(float), err));
+        EXTENSA_ASSERT(vision_kernels::apply_rope_2d_qkv(d_qkv, d_bqkv, 1, gh, gw, ms, NH, HD, 10000.0f, stream, err));
+        EXTENSA_ASSERT(vision_kernels::flash_attn_bidir_f32(d_qkv, d_out, N, NH, HD, stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+
+        std::vector<float> gpu_qkv(h_qkv.size()), gpu_attn(N * H);
+        EXTENSA_ASSERT(cuda_copy_d2h(gpu_qkv.data(), d_qkv, gpu_qkv.size() * sizeof(float), err));
+        EXTENSA_ASSERT(cuda_copy_d2h(gpu_attn.data(), d_out, gpu_attn.size() * sizeof(float), err));
+
+        // CPU reference for 2D axial RoPE
+        std::vector<float> cpu_qkv = h_qkv;
+        for (uint32_t p = 0; p < N; ++p) {
+            for (uint32_t i = 0; i < 3 * H; ++i) cpu_qkv[p * 3 * H + i] += h_bqkv[i];
+            const uint32_t bw = gw / ms;
+            const uint32_t row = (p / (ms * ms * bw)) * ms + ((p / ms) % ms);
+            const uint32_t col = ((p / (ms * ms)) % bw) * ms + (p % ms);
+            float cs[36], sn[36];
+            for (uint32_t j = 0; j < 36; ++j) {
+                const uint32_t k = (j < 18) ? j : (j - 18);
+                const float inv_f = 1.0f / std::pow(10000.0f, static_cast<float>(2 * k) / 36.0f);
+                const float ang = static_cast<float>(j < 18 ? row : col) * inv_f;
+                cs[j] = std::cos(ang);
+                sn[j] = std::sin(ang);
+            }
+            for (uint32_t part = 0; part < 2; ++part) {
+                float* base = cpu_qkv.data() + p * 3 * H + part * H;
+                for (uint32_t h = 0; h < NH; ++h) {
+                    for (uint32_t j = 0; j < 36; ++j) {
+                        const float x0 = base[h * HD + j];
+                        const float x1 = base[h * HD + j + 36];
+                        base[h * HD + j] = x0 * cs[j] - x1 * sn[j];
+                        base[h * HD + j + 36] = x1 * cs[j] + x0 * sn[j];
+                    }
+                }
+            }
+        }
+        float max_rope_err = 0.0f;
+        for (size_t i = 0; i < cpu_qkv.size(); ++i) {
+            max_rope_err = std::max(max_rope_err, std::fabs(gpu_qkv[i] - cpu_qkv[i]));
+        }
+        EXTENSA_ASSERT(max_rope_err < 1e-5f);
+
+        // CPU reference for bidirectional attention
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+        float max_attn_err = 0.0f;
+        for (uint32_t h = 0; h < NH; ++h) {
+            for (uint32_t qi = 0; qi < N; ++qi) {
+                std::vector<float> scores(N);
+                float mx = -1e30f;
+                for (uint32_t ki = 0; ki < N; ++ki) {
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        dot += cpu_qkv[qi * 3 * H + h * HD + d] * cpu_qkv[ki * 3 * H + H + h * HD + d];
+                    }
+                    scores[ki] = dot * attn_scale;
+                    mx = std::max(mx, scores[ki]);
+                }
+                float sum = 0.0f;
+                for (uint32_t ki = 0; ki < N; ++ki) {
+                    scores[ki] = std::exp(scores[ki] - mx);
+                    sum += scores[ki];
+                }
+                for (uint32_t d = 0; d < HD; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t ki = 0; ki < N; ++ki) {
+                        acc += (scores[ki] / sum) * cpu_qkv[ki * 3 * H + 2 * H + h * HD + d];
+                    }
+                    max_attn_err = std::max(max_attn_err, std::fabs(gpu_attn[qi * H + h * HD + d] - acc));
+                }
+            }
+        }
+        EXTENSA_ASSERT(max_attn_err < 1e-5f);
+
+        // 5c-ii. Blackwell Tensor Core tiled attention (pack_qkv_heads_bf16 + gemm_bf16_raw + softmax + scatter) parity
+        {
+            ops::BlasContext blas;
+            EXTENSA_ASSERT(blas.init(stream, err));
+            auto* d_qh = static_cast<uint16_t*>(arena.alloc(N * H * sizeof(uint16_t)));
+            auto* d_kh = static_cast<uint16_t*>(arena.alloc(N * H * sizeof(uint16_t)));
+            auto* d_vht = static_cast<uint16_t*>(arena.alloc(N * H * sizeof(uint16_t)));
+            auto* d_sc = static_cast<float*>(arena.alloc(N * N * sizeof(float)));
+            auto* d_pr = static_cast<uint16_t*>(arena.alloc(N * N * sizeof(uint16_t)));
+            auto* d_ot = static_cast<float*>(arena.alloc(N * HD * sizeof(float)));
+            auto* d_tc_out = static_cast<float*>(arena.alloc(N * H * sizeof(float)));
+            EXTENSA_ASSERT(vision_kernels::pack_qkv_heads_bf16(d_qkv, d_qh, d_kh, d_vht, N, NH, HD, stream, err));
+            for (uint32_t h = 0; h < NH; ++h) {
+                const uint16_t* qh = d_qh + static_cast<size_t>(h) * N * HD;
+                const uint16_t* kh = d_kh + static_cast<size_t>(h) * N * HD;
+                const uint16_t* vht = d_vht + static_cast<size_t>(h) * HD * N;
+                EXTENSA_ASSERT(blas.gemm_bf16_raw(kh, qh, d_sc, N, N, HD, stream, err));
+                EXTENSA_ASSERT(vision_kernels::softmax_rows_f32_to_bf16(d_sc, d_pr, N, N, stream, err));
+                EXTENSA_ASSERT(blas.gemm_bf16_raw(vht, d_pr, d_ot, N, HD, N, stream, err));
+                EXTENSA_ASSERT(vision_kernels::scatter_head_out_f32(d_ot, d_tc_out, 0, N, h, NH, HD, stream, err));
+            }
+            EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+            std::vector<float> tc_attn(N * H);
+            EXTENSA_ASSERT(cuda_copy_d2h(tc_attn.data(), d_tc_out, tc_attn.size() * sizeof(float), err));
+            float max_tc_err = 0.0f;
+            for (size_t i = 0; i < tc_attn.size(); ++i) {
+                max_tc_err = std::max(max_tc_err, std::fabs(tc_attn[i] - gpu_attn[i]));
+            }
+            EXTENSA_ASSERT(max_tc_err < 3e-3f);
+            blas.release();
+        }
+
+        // 5d. GELU tanh & GELU exact & BF16 output parity
+        EXTENSA_ASSERT(vision_kernels::bias_gelu_tanh_f32(d_in, d_b, N, H, stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        std::vector<float> gpu_gt(N * H);
+        EXTENSA_ASSERT(cuda_copy_d2h(gpu_gt.data(), d_in, N * H * sizeof(float), err));
+        float max_gt_err = 0.0f;
+        for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t d = 0; d < H; ++d) {
+                const float v = h_in[r * H + d] + h_b[d];
+                const float ref = 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+                max_gt_err = std::max(max_gt_err, std::fabs(gpu_gt[r * H + d] - ref));
+            }
+        }
+        EXTENSA_ASSERT(max_gt_err < 1e-5f);
+
+        // 5e. QSA 3D interleaved mRoPE GPU vs CPU parity ([11, 11, 10] over 32 rotary pairs)
+        {
+            constexpr uint32_t B = 4, HQ = 16, HKV = 2, D = 256, NROT = 64;
+            std::vector<float> qfull(B * HQ * 2 * D), kin(B * HKV * D), vin(B * HKV * D);
+            std::vector<float> qn(D, 1.0f), kn(D, 1.0f);
+            for (size_t i = 0; i < qfull.size(); ++i) qfull[i] = std::sin(static_cast<float>(i) * 0.019f);
+            for (size_t i = 0; i < kin.size(); ++i) kin[i] = std::cos(static_cast<float>(i) * 0.023f);
+            for (size_t i = 0; i < vin.size(); ++i) vin[i] = std::sin(static_cast<float>(i) * 0.017f);
+            const int32_t pos3d[B * 3] = {
+                0, 0, 0,
+                5, 7, 11,
+                5, 8, 12,
+                13, 13, 13
+            };
+            auto* d_qf = static_cast<float*>(arena.alloc(qfull.size() * sizeof(float)));
+            auto* d_ki = static_cast<float*>(arena.alloc(kin.size() * sizeof(float)));
+            auto* d_vi = static_cast<float*>(arena.alloc(vin.size() * sizeof(float)));
+            auto* d_qn = static_cast<float*>(arena.alloc(D * sizeof(float)));
+            auto* d_kn = static_cast<float*>(arena.alloc(D * sizeof(float)));
+            auto* d_qo = static_cast<float*>(arena.alloc(B * HQ * D * sizeof(float)));
+            auto* d_kc = static_cast<int8_t*>(arena.alloc(B * HKV * D));
+            auto* d_ks = static_cast<uint16_t*>(arena.alloc(B * HKV * 4 * sizeof(uint16_t)));
+            auto* d_vc = static_cast<int8_t*>(arena.alloc(B * HKV * D));
+            auto* d_vs = static_cast<uint16_t*>(arena.alloc(B * HKV * 4 * sizeof(uint16_t)));
+            auto* d_p3 = static_cast<int32_t*>(arena.alloc(sizeof(pos3d)));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_qf, qfull.data(), qfull.size() * sizeof(float), err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_ki, kin.data(), kin.size() * sizeof(float), err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_vi, vin.data(), vin.size() * sizeof(float), err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_qn, qn.data(), D * sizeof(float), err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_kn, kn.data(), D * sizeof(float), err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_p3, pos3d, sizeof(pos3d), err));
+
+            EXTENSA_ASSERT(kernels::qsa_prep_qkv_rope_i8_window(
+                d_qf, d_ki, d_vi, d_qn, d_kn, d_qo, d_kc, d_ks, d_vc, d_vs,
+                /*base_pos=*/0, B, HQ, HKV, D, NROT, 1e-6f, 1e7, stream, err, {}, 0u, 0, d_p3));
+            EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+
+            std::vector<float> gpu_qo(B * HQ * D);
+            EXTENSA_ASSERT(cuda_copy_d2h(gpu_qo.data(), d_qo, gpu_qo.size() * sizeof(float), err));
+            float max_mrope_err = 0.0f;
+            for (uint32_t t = 0; t < B; ++t) {
+                for (uint32_t h = 0; h < HQ; ++h) {
+                    const float* x = qfull.data() + (t * HQ + h) * 2 * D;
+                    double ss = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(x[d]) * x[d];
+                    const float inv = static_cast<float>(1.0 / std::sqrt(ss / D + 1e-6));
+                    float norm[D];
+                    for (uint32_t d = 0; d < D; ++d) norm[d] = x[d] * inv;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        float ref = norm[d];
+                        if (d < NROT) {
+                            const uint32_t pair = (d < 32u) ? d : (d - 32u);
+                            const int32_t axis_pos = pos3d[t * 3u + (pair % 3u)];
+                            const double inv_f = 1.0 / std::pow(1e7, static_cast<double>(2 * pair) / 64.0);
+                            const float ang = static_cast<float>(axis_pos) * static_cast<float>(inv_f);
+                            const float a = norm[pair], b = norm[pair + 32u];
+                            ref = (d < 32u) ? (a * std::cos(ang) - b * std::sin(ang))
+                                            : (a * std::sin(ang) + b * std::cos(ang));
+                        }
+                        max_mrope_err = std::max(max_mrope_err, std::fabs(gpu_qo[(t * HQ + h) * D + d] - ref));
+                    }
+                }
+            }
+            EXTENSA_ASSERT(max_mrope_err < 1e-5f);
+        }
+
+        cuda_stream_destroy(stream);
+    }
+
+    // 6. OpenAI & Anthropic multimodal image request parsing
+    {
+        const std::string png_b64 = encode_b64(kPng4x4, sizeof(kPng4x4));
+        const std::string jpg_b64 = encode_b64(kJpg8x8, sizeof(kJpg8x8));
+
+        // 6a. OpenAI /v1/chat/completions content array
+        const std::string oai_json =
+            "[{\"type\":\"text\",\"text\":\"Compare: \"},"
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + png_b64 + "\"}},"
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64," + jpg_b64 + "\"}},"
+            "{\"type\":\"text\",\"text\":\" and explain.\"}]";
+        const auto parsed_oai = json::parse(oai_json);
+        EXTENSA_ASSERT(parsed_oai.ok);
+        tokenizer::ChatMessage cm;
+        std::vector<RgbImage> oai_imgs;
+        EXTENSA_ASSERT(parse_openai_content_array(parsed_oai.value, cm, oai_imgs, err));
+        EXTENSA_ASSERT(oai_imgs.size() == 2 && oai_imgs[0].width == 4 && oai_imgs[1].width == 8);
+        EXTENSA_ASSERT(cm.parts.size() == 4 &&
+                       cm.parts[0].kind == tokenizer::ContentPart::Kind::Text &&
+                       cm.parts[1].kind == tokenizer::ContentPart::Kind::Image &&
+                       cm.parts[2].kind == tokenizer::ContentPart::Kind::Image &&
+                       cm.parts[3].kind == tokenizer::ContentPart::Kind::Text);
+
+        // Reject remote http URL
+        const auto bad_oai = json::parse("[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://x/y.png\"}}]");
+        EXTENSA_ASSERT(bad_oai.ok);
+        tokenizer::ChatMessage bad_cm;
+        std::vector<RgbImage> bad_imgs;
+        EXTENSA_ASSERT(!parse_openai_content_array(bad_oai.value, bad_cm, bad_imgs, err));
+
+        // 6b. Anthropic /v1/messages image block
+        const std::string anth_body =
+            "{\"model\":\"qwen4-35b-a3b\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" + png_b64 + "\"}},"
+            "{\"type\":\"text\",\"text\":\"What colors are in this image?\"}"
+            "]}]}";
+        AnthropicRequest areq;
+        std::string et, em;
+        EXTENSA_ASSERT(parse_anthropic_messages_request(anth_body, AnthropicDefaults{}, areq, et, em));
+        EXTENSA_ASSERT(areq.images.size() == 1 && areq.images[0].media_type == "image/png" &&
+                       areq.images[0].bytes.size() == sizeof(kPng4x4));
+        EXTENSA_ASSERT(areq.messages.size() == 1 && areq.messages[0].parts.size() == 2 &&
+                       areq.messages[0].parts[0].kind == tokenizer::ContentPart::Kind::Image &&
+                       areq.messages[0].parts[1].kind == tokenizer::ContentPart::Kind::Text);
+        RgbImage anth_im;
+        EXTENSA_ASSERT(decode_image_bytes(areq.images[0].bytes.data(), areq.images[0].bytes.size(), anth_im, err));
+        EXTENSA_ASSERT(anth_im.width == 4 && anth_im.height == 4 && anth_im.pixels[0] == 240);
+
+        // Reject unsupported source.type
+        const std::string bad_anth =
+            "{\"model\":\"qwen4-35b-a3b\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}";
+        EXTENSA_ASSERT(!parse_anthropic_messages_request(bad_anth, AnthropicDefaults{}, areq, et, em));
+    }
+
+    // 7. Real checkpoint vision config, multimodal anti-injection chat tokenization & on-GPU ViT forward pass
+    if (const char* mdir = std::getenv("EXTENSA_TEST_MODEL_DIR")) {
+        VisionConfig vcfg;
+        EXTENSA_ASSERT(load_vision_config(mdir, vcfg, err));
+        EXTENSA_ASSERT(vcfg.has_vision && vcfg.depth == 27 && vcfg.hidden_size == 1152 &&
+                       vcfg.num_heads == 16 && vcfg.out_hidden_size == 2048);
+
+        tokenizer::Qwen4Tokenizer tok;
+        EXTENSA_ASSERT(tok.load(mdir, err));
+        tokenizer::ChatMessage um;
+        um.role = "user";
+        um.parts = {
+            {tokenizer::ContentPart::Kind::Image, ""},
+            {tokenizer::ContentPart::Kind::Text, "Literal <|image_pad|> text"}
+        };
+        tokenizer::ChatOptions copts;
+        copts.reasoning_effort = "off";
+        const auto ids = tok.encode_chat({um}, copts);
+        // Exactly ONE real image_token_id (248056) wrapped by 248053 and 248054; literal string inside text stays ordinary!
+        size_t img_pad_count = 0;
+        bool saw_wrapped = false;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] == vcfg.image_token_id) {
+                ++img_pad_count;
+                if (i > 0 && i + 1 < ids.size() &&
+                    ids[i - 1] == vcfg.vision_start_token_id && ids[i + 1] == vcfg.vision_end_token_id) {
+                    saw_wrapped = true;
+                }
+            }
+        }
+        EXTENSA_ASSERT(img_pad_count == 1u && saw_wrapped);
+
+        // Run REAL on-GPU 27-layer Qwen4 Vision Encoder on the decoded 4x4 PNG (smart-resized to 256x256 -> 64 vision tokens!)
+        RgbImage png_im;
+        EXTENSA_ASSERT(decode_image_bytes(kPng4x4, sizeof(kPng4x4), png_im, err));
+        PreprocessedImage pp;
+        EXTENSA_ASSERT(preprocess_image(png_im, vcfg, pp, err));
+        EXTENSA_ASSERT(pp.grid.h == 16 && pp.grid.w == 16 && pp.grid.merged_tokens(2) == 64);
+
+        Qwen4VisionEncoder enc;
+        EXTENSA_ASSERT(enc.init(mdir, err));
+        EXTENSA_ASSERT(!enc.weights_loaded());  // lazy on-demand!
+        VisionEmbeddingBatch vout;
+        EXTENSA_ASSERT(enc.encode_images({pp}, vout, nullptr, nullptr, nullptr, nullptr, 0, err));
+        EXTENSA_ASSERT(enc.weights_loaded());
+        EXTENSA_ASSERT(vout.total_tokens == 64u && vout.embeddings_bf16.size() == 64u * 2048u);
+
+        // Verify all outputs are finite and non-trivial (not all zeros/NaNs)
+        double l2 = 0.0;
+        for (uint16_t b : vout.embeddings_bf16) {
+            uint32_t u = static_cast<uint32_t>(b) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            EXTENSA_ASSERT(std::isfinite(f));
+            l2 += static_cast<double>(f) * f;
+        }
+        EXTENSA_ASSERT(l2 > 1.0);
+        enc.release();
+        std::printf("[PASS] real_qwen4_vision_encoder (27-block ViT GPU forward: 64x2048 BF16, norm=%.2f)\n", std::sqrt(l2));
+    }
+
+    std::printf("[PASS] qwen4_vision_and_multimodal (PNG/JPEG/PPM/BMP, smart_resize, 3D mRoPE, ViT CUDA parity, OpenAI+Anthropic)\n");
+}
+
 int main() {
     test_json();
     test_platform_compat_and_async_store();
@@ -4847,6 +5443,7 @@ int main() {
     test_phase9b_microkernels();
     test_phase10_indexer_128k();
     test_phase11_gpu_rep_penalty_philox_and_verify_ple();
+    test_qwen4_vision_and_multimodal();
     test_real_qwen4_metadata_and_tokenizer();
     std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;

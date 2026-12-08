@@ -16,6 +16,7 @@ CORE_CXX = [
     "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
     "src/server/tool_calling.cpp",
+    "src/server/anthropic_protocol.cpp",
 ]
 
 CORE_CU = [

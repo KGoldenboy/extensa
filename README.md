@@ -27,7 +27,7 @@ Most high-speed LLM engines assume a 24–128 GB datacenter card. Extensa is eng
 - **8–10× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **112–128 tok/s** in real interactive `T=0.7` chat (and **147–213 tok/s** on GSM8K/code/JSON) at **128K context** on an 8 GB RTX 5060 Laptop (`3,184 / 10,240` hot experts in VRAM) — **8–10× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **2×+ faster** than even 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **50×+ faster** on prompt prefill (`1,706–1,845` vs `~30 tok/s`). Auto-scales automatically to 16–128 GB Blackwell GPUs (bulk-loading all `10,240` experts into VRAM on 24 GB+ cards with zero CPU misses!).
 - **Gives 100% of your GPU back when idle:** Pass `--idle-sleep 300` and Extensa tears down its CUDA context (`0 MiB` VRAM via `cudaDeviceReset()`) and releases host expert RAM while `/health` stays responsive (`"sleeping": true`), transparently reloading on the next request via sequential shard streaming with per-shard page-cache eviction (zero swap storm on 32 GB laptops).
 - **Elastic 128K+ context & Radix Prefix Cache:** Demand-paged INT8 KV pages borrow tail VRAM slots only as your conversation grows, spill cold pages to pinned host RAM backed by a compact VRAM-resident pooled QSA indexer, and deduplicate multi-turn / system-prompt KV pages across branching chats in an SGLang-style **Radix Prefix Cache** (`1.5 GiB` unique RAM cap).
-- **Drop-in OpenAI-compatible server + Tool Calling & Structured JSON Outputs:** Streaming SSE `/v1/chat/completions`, `<think>` reasoning separation, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), `developer` role, OpenAI `tools` / `tool_calls` (streaming and non-streaming with schema-aware typing), exact SSE `stop` sequence filtering, OpenAI `response_format` (`json_object` & `json_schema`) with **0.00 ms grammar-forced speculation** (keeping `<think>` unconstrained), live `/metrics` JSON telemetry, and constant-time Bearer token auth (`--api-key-file`).
+- **Drop-in OpenAI + Anthropic-compatible server + Streaming Tool Calling & Structured JSON Outputs:** Streaming SSE `/v1/chat/completions` and Anthropic Messages API `/v1/messages`, `<think>` reasoning separation, `reasoning_effort` / Anthropic `thinking` + `output_config.effort`, `developer` role, incremental streaming tool calls (`tools` / `tool_calls` / `tool_use` with schema-aware typing, token-level forced `tool_choice`, and `parallel_tool_calls: false` / `disable_parallel_tool_use`), exact SSE `stop` / `stop_sequences` filtering, OpenAI `response_format` (`json_object` & `json_schema`) with **0.00 ms grammar-forced speculation** (keeping `<think>` unconstrained), `Transfer-Encoding: chunked` + `Expect: 100-continue` + mid-prefill/decode client disconnect cancellation, live `/metrics` JSON telemetry, and constant-time `Authorization: Bearer` / `x-api-key` auth (`--api-key-file`).
 
 ---
 
@@ -37,12 +37,12 @@ Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usabl
 
 | Engine | Hardware | VRAM | Everyday Decode (`c=1`) | Prefill | Notes |
 |---|---|---:|---:|---:|---|
-| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **112–128 tok/s** interactive<br>(`147–213` GSM8K/code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | **`0.019` KLD** (`0.0009` p50) · **128K ctx** · `54/54` tests pass |
+| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **112–128 tok/s** interactive<br>(`147–213` GSM8K/code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | **`0.019` KLD** (`0.0009` p50) · **128K ctx** · `58/58` tests pass |
 | `llama.cpp` (`UD-IQ2_XXS` 2-bit) | RTX 5060 Laptop | 8 GB | 44–51 tok/s | ~100–200 tok/s | Heavy 2-bit quantization loss, short context |
 | `llama.cpp` (`Q4_K_XL` 4-bit hybrid) | RTX 5060 / 5060 Ti | 8–16 GB | 10–15 tok/s | 25–35 tok/s | Full 4-bit quality, bottlenecked by CPU MoE offload |
 | `vLLM` / `SGLang` | Datacenter / 24 GB+ | 24–80 GB | 50–160 tok/s | fast | Multi-user serving engines; cannot load on 8–16 GB GPUs |
 
-> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat runs **112–128 tok/s** (`112.3` technical prose, `125.3` C++20, `128.3` chat, `147.3` GSM8K) via exact Leviathan-Chen & Sun et al. Block Verification, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code; `+11.1%` cold-start boost via prompt-seeded warm-start), verbatim code edits hit **198.8 tok/s** via `V=16` Suffix Automaton matching, and greedy code/JSON peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prefill (`+24.8%` on 51.6K spilled-KV prefill via VRAM pooled QSA indexing), **`0.019` mean / `0.0009` median KL-divergence** vs raw unquantized BF16 dense (`100%` reference top-1 in top-5 over 322 mixed code/prose/JSON tokens), `54/54` unit & GPU/Vulkan parity tests passing, and **0 MiB** VRAM when idle-sleeping.
+> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat runs **112–128 tok/s** (`112.3` technical prose, `125.3` C++20, `128.3` chat, `147.3` GSM8K) via exact Leviathan-Chen & Sun et al. Block Verification, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code; `+11.1%` cold-start boost via prompt-seeded warm-start), verbatim code edits hit **198.8 tok/s** via `V=16` Suffix Automaton matching, and greedy code/JSON peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prefill (`+24.8%` on 51.6K spilled-KV prefill via VRAM pooled QSA indexing), **`0.019` mean / `0.0009` median KL-divergence** vs raw unquantized BF16 dense (`100%` reference top-1 in top-5 over 322 mixed code/prose/JSON tokens), `58/58` unit & GPU/Vulkan parity tests passing, and **0 MiB** VRAM when idle-sleeping.
 
 ---
 
@@ -74,7 +74,7 @@ hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/models/qwe
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwen4-35b-a3b-dflash2
 ```
 
-### 2. Start the OpenAI-Compatible Server
+### 2. Start the OpenAI + Anthropic-Compatible Server
 ```bash
 ./build/extensa serve ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
   --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
@@ -83,7 +83,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
   --model-name extensa-qwen4
 ```
 
-Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK) at `http://127.0.0.1:8087/v1`, or inspect live engine telemetry at `GET http://127.0.0.1:8087/metrics`.
+Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK) at `http://127.0.0.1:8087/v1`, any Anthropic Messages client (Claude Code, Anthropic SDKs) at `http://127.0.0.1:8087`, or inspect live engine telemetry at `GET http://127.0.0.1:8087/metrics`.
 
 ### 3. Or Run One-Shot CLI
 ```bash
@@ -94,6 +94,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
   --effort low --temp 0.0 --max-tokens 512
 
 # Grammar-constrained JSON Schema output (0.00 ms forced schema-key drafting)
+printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type":"string"}},"required":["name","version"]}\n' > schema.json
 ./build/extensa generate ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
   --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
   --prompt "Return name and version for Extensa." \
@@ -102,7 +103,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 # Inspect model shards, VRAM budget, and expert slot allocation
 ./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4 --ctx 16384
 
-# Run unit & GPU/Vulkan kernel parity tests (54/54)
+# Run unit & GPU/Vulkan kernel parity tests (58/58)
 ./build/extensa-test
 ```
 
@@ -141,7 +142,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 - `extensa load-test    <model_dir> [--ctx N] [--buffered-ple]` — Benchmark cold load & warm-cache hydration
 - `extensa generate     <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [options]` — One-shot CLI generation
 - `extensa dump-logits  <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N]` — Dump per-token FP32 logits (combine with `EXTENSA_DENSE_BF16=1` for KLD scoring)
-- `extensa serve        <model_dir> [options]` — OpenAI-compatible HTTP/SSE server
+- `extensa serve        <model_dir> [options]` — OpenAI + Anthropic-compatible HTTP/SSE server
 
 ### CLI Flags
 
@@ -159,7 +160,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 | `--json-object` / `--json-schema <PATH>` | off | Enforce valid JSON object or OpenAI JSON Schema via compiled PDA with `0.00 ms` forced-token speculation (`generate`) |
 | `--host` / `--port` | `127.0.0.1` / `8087` | Bind address and TCP port (`serve`) |
 | `--model-name <ID>` | `qwen4-35b-a3b` | Model ID advertised by `/v1/models` |
-| `--api-key-file <PATH>` | none | Constant-time `Authorization: Bearer <key>` auth on `/v1/*` and `/metrics` (`/health` stays open) |
+| `--api-key-file <PATH>` | none | Constant-time `Authorization: Bearer <key>` or `x-api-key: <key>` auth on `/v1/*` and `/metrics` (`/health` stays open) |
 | `--idle-sleep <SEC>` | `0` (off) | Release 100% of VRAM & host experts after `SEC` idle seconds; auto-wake on next request |
 | `--expert-profile <PATH>` | `<model_dir>/.extensa-warm-cache.bin` | Pre-warmed `40×256` hot-expert profile path |
 | `--buffered-ple` | off (`O_DIRECT`) | Use buffered page-cache I/O instead of `O_DIRECT` for the NVMe PLE table |
@@ -181,10 +182,12 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 - `EXTENSA_DISABLE_THP_PIN` — Set to `1` to disable 2 MiB THP pinned host arena registration
 
 ### HTTP Endpoints
-- `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, `tools` / `tool_calls` & `tool` messages, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)
+- `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, incremental streaming `tools` / `tool_calls` & `tool` messages, token-level forced `tool_choice` (`none` / `auto` / `required` / named function) + `parallel_tool_calls`, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)
+- `POST /v1/messages` — Anthropic Messages API (SSE `message_start` / `content_block_*` / `message_delta` / `message_stop` & non-streaming JSON, `system` string/blocks, `thinking` + `output_config.effort`, incremental streaming `tool_use` / `tool_result`, `tool_choice` (`auto` / `none` / `any` / `tool`) + `disable_parallel_tool_use`, `stop_sequences`, `x-api-key` auth, Anthropic-formatted JSON errors)
 - `GET /v1/models` — Active model metadata (non-blocking fast path)
 - `GET /metrics` — Live JSON telemetry: active expert slots, overall & decode-only expert hit rates, speculative acceptance / Branch B wins / grammar-forced tokens, and Radix Prefix Cache deduplication stats
 - `GET /health` · `GET /` — Non-blocking health & sleep-state probe (never blocks during prefill, generation, or sleep)
+- **HTTP/1.1 transport:** Supports `Content-Length` and RFC 9112 `Transfer-Encoding: chunked` request bodies (32 MiB limit with `413 Payload Too Large`), `Expect: 100-continue`, CORS headers (`Authorization`, `x-api-key`, `anthropic-version`, `anthropic-beta`), and instant client-disconnect cancellation across queued sockets, prefill chunks, and decode.
 
 </details>
 
@@ -199,9 +202,9 @@ extensa/
 │   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, 2 MiB THP/VRAM arenas, Radix Prefix Cache, io_uring PLE
 │   ├── ops/                     # sm_120a/89/86 Q6_32/FP8/NVFP4 CUDA kernels, Philox RNG, AVX-VNNI CPU MoE & Vulkan iGPU shaders
 │   ├── tokenizer/               # Native tiktoken.model BPE + PCRE2-JIT pretokenizer + chat framing
-│   ├── server/                  # Non-blocking OpenAI HTTP/SSE server, tool calling, JSON Schema PDA grammar, exact SSE stop filter, /metrics & idle-sleep
+│   ├── server/                  # Non-blocking OpenAI + Anthropic HTTP/SSE server, incremental streaming tool calling, forced tool_choice, JSON Schema PDA grammar, exact SSE stop filter, /metrics & idle-sleep
 │   └── models/qwen4_moe/        # Qwen4-35B-A3B engine, GDN/QSA/HC ops, ReplaySSM, O(1) SAM, tree verify, elastic KV & DFlash2
-└── tests/                       # C++20/CUDA/Vulkan unit & numerical parity test suite (build/extensa-test, 54/54)
+└── tests/                       # C++20/CUDA/Vulkan unit & numerical parity test suite (build/extensa-test, 58/58)
 ```
 
 ---

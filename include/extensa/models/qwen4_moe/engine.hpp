@@ -19,9 +19,16 @@
 
 namespace extensa::server {
 class JsonGrammarRunner;
+class ToolChoiceRunner;
 }
 
 namespace extensa::models::qwen4_moe {
+
+struct CancelCheck {
+    bool (*fn)(void*){nullptr};
+    void* ctx{nullptr};
+    bool is_cancelled() const { return fn && fn(ctx); }
+};
 
 struct SamplingParams {
     float temperature{0.0f};
@@ -119,7 +126,12 @@ public:
 
     // Batched prefill (chunked via cuBLAS Tensor Cores): reads dense weights ONCE per 32 tokens!
     // Advances internal state for all `count` tokens and optionally computes logits for the last token.
-    bool forward_batch(const int32_t* token_ids, uint32_t count, bool compute_last_logits, std::string& err);
+    bool forward_batch(const int32_t* token_ids,
+                       uint32_t count,
+                       bool compute_last_logits,
+                       std::string& err,
+                       CancelCheck cancel = {},
+                       bool* out_cancelled = nullptr);
 
     // Smart prefix-cached prefill for multi-turn chat servers:
     // Reuses live engine state on exact continuation or restores system-prompt / turn RAM checkpoints,
@@ -129,30 +141,34 @@ public:
                         uint32_t& out_cached_tokens,
                         std::string& err,
                         uint32_t sys_prefix_hint = 0,
-                        const std::vector<uint32_t>& extra_ckpt_hints = {});
+                        const std::vector<uint32_t>& extra_ckpt_hints = {},
+                        CancelCheck cancel = {},
+                        bool* out_cancelled = nullptr);
 
     // Snapshot / restore recurrent state (~63 MiB) to host RAM for instant system-prompt reuse.
     bool save_checkpoint(std::string& err);
     bool restore_checkpoint(std::string& err);
 
-    // Sample next token from the current logits buffer (optionally constrained by JSON Schema grammar).
+    // Sample next token from the current logits buffer (optionally constrained by JSON Schema grammar or tool_choice).
     bool sample_next(const SamplingParams& params,
                      const std::vector<int32_t>& recent_tokens,
                      int32_t& out_token,
                      std::string& err,
-                     const server::JsonGrammarRunner* grammar = nullptr);
+                     const server::JsonGrammarRunner* grammar = nullptr,
+                     server::ToolChoiceRunner* tool_choice = nullptr);
 
     // Run one lossless DFlash2 draft + target verify + fast GPU rollback + commit round.
     // `anchor_tok` is the already-sampled token sitting at `pos_` (not yet forwarded through target).
     // Appends 1..min(block_size, max_new_tokens) newly emitted tokens to `out_tokens` (stopping at EOS/EOT).
-    // When `grammar` is non-null and active, uses grammar-guided forced-token speculation + schema-valid masking.
+    // When `grammar` or `tool_choice` is non-null and active, uses forced-token speculation + valid-token masking.
     bool speculative_step(int32_t anchor_tok,
                           uint32_t max_new_tokens,
                           const SamplingParams& params,
                           const std::vector<int32_t>& recent_tokens,
                           std::vector<int32_t>& out_tokens,
                           std::string& err,
-                          server::JsonGrammarRunner* grammar = nullptr);
+                          server::JsonGrammarRunner* grammar = nullptr,
+                          server::ToolChoiceRunner* tool_choice = nullptr);
 
     // Read current logits [vocab_size] to host (for diagnostics/tests).
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
@@ -199,7 +215,9 @@ private:
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,
-                             std::string& err);
+                             std::string& err,
+                             CancelCheck cancel = {},
+                             bool* out_cancelled = nullptr);
     bool rollback_verify_state(uint32_t accepted,
                                int32_t base_pos,
                                int32_t base_prev1,

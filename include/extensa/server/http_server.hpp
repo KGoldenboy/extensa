@@ -3,11 +3,16 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace extensa::server {
+
+inline constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
+inline constexpr size_t kMaxHttpBodyBytes = 32u << 20;  // 32 MiB
 
 struct ServerConfig {
     std::string host{"127.0.0.1"};
@@ -20,7 +25,7 @@ struct ServerConfig {
     float default_temperature{0.7f};
     float default_top_p{0.95f};
     int32_t default_top_k{40};
-    std::string api_key;              // empty = no Bearer auth required
+    std::string api_key;              // empty = no Bearer/x-api-key auth required
 };
 
 struct ServerHooks {
@@ -34,7 +39,58 @@ struct ServerHooks {
     std::function<models::qwen4_moe::Qwen4Engine*()> peek_engine;
 };
 
-// Blocking OpenAI-compatible HTTP/1.1 + SSE server (/health, /metrics, /v1/models, /v1/chat/completions).
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string http_version;
+    std::string authorization;
+    std::string x_api_key;
+    std::string anthropic_version;
+    std::string anthropic_beta;
+    std::string content_type;
+    size_t content_length{0};
+    bool has_content_length{false};
+    bool chunked{false};
+    bool expect_continue{false};
+    std::string body;
+};
+
+enum class HttpReadStatus : uint8_t {
+    Ok = 0,
+    Incomplete,
+    BadRequest,
+    PayloadTooLarge,
+    IoError,
+};
+
+// Parses HTTP/1.1 request line + headers (raw text before the terminating "\r\n\r\n").
+bool parse_http_headers(std::string_view raw_headers, HttpRequest& req, std::string* err = nullptr);
+
+// Decodes an RFC 9112 Transfer-Encoding: chunked payload up to `max_bytes`.
+// Returns Ok when complete, Incomplete when more bytes are required, BadRequest on syntax error,
+// or PayloadTooLarge if the decoded payload exceeds `max_bytes`.
+HttpReadStatus decode_chunked_body(std::string_view raw,
+                                   std::string& out_body,
+                                   size_t max_bytes = kMaxHttpBodyBytes,
+                                   size_t* bytes_consumed = nullptr,
+                                   std::string* err = nullptr);
+
+// Reads an HTTP/1.1 request from a socket, handling Content-Length, Transfer-Encoding: chunked,
+// Expect: 100-continue, and 32 MiB max body size (PayloadTooLarge).
+HttpReadStatus read_http_request(int fd,
+                                 HttpRequest& req,
+                                 int idle_timeout_ms = 30000,
+                                 size_t max_body_bytes = kMaxHttpBodyBytes,
+                                 std::string* err = nullptr);
+
+// Constant-time auth check accepting `Authorization: Bearer <key>` or `x-api-key: <key>`.
+bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);
+
+// Non-blocking peer disconnect check using poll(POLLRDHUP|POLLHUP|POLLERR) + recv(MSG_PEEK|MSG_DONTWAIT).
+bool is_client_disconnected(int fd);
+
+// Blocking OpenAI + Anthropic-compatible HTTP/1.1 + SSE server
+// (/health, /metrics, /v1/models, /v1/chat/completions, /v1/messages).
 // Returns 0 on clean shutdown (SIGINT/SIGTERM), non-zero on startup error.
 int run_openai_server(const ServerHooks& hooks,
                       const tokenizer::Qwen4Tokenizer& tokenizer,

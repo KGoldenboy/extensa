@@ -5,6 +5,7 @@
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
+#include "extensa/server/tool_choice.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2765,14 +2766,23 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                    const std::vector<int32_t>& recent_tokens,
                                    std::vector<int32_t>& out_tokens,
                                    std::string& err,
-                                   server::JsonGrammarRunner* grammar) {
+                                   server::JsonGrammarRunner* grammar,
+                                   server::ToolChoiceRunner* tool_choice) {
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
     out_tokens.clear();
     if (max_new_tokens == 0) return true;
 
     const bool grammar_active = (grammar != nullptr && grammar->is_active());
-    const int32_t wait_think_end = (grammar != nullptr && !grammar->is_active()) ? grammar->activate_after_tok() : -1;
+    const bool tc_active = (!grammar_active && tool_choice != nullptr &&
+                            tool_choice->is_active() && tool_choice->is_constraining());
+    const bool constrained_active = grammar_active || tc_active;
+    int32_t wait_think_end = -1;
+    if (grammar != nullptr && !grammar->is_active()) {
+        wait_think_end = grammar->activate_after_tok();
+    } else if (tool_choice != nullptr && !tool_choice->is_active() && tool_choice->is_constraining()) {
+        wait_think_end = tool_choice->activate_after_tok();
+    }
 
     // If structured JSON schema just finished on `anchor_tok`, terminate immediately with EOS (0 ms!).
     if (grammar_active && grammar->is_complete()) {
@@ -2784,7 +2794,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (!has_drafter() || max_new_tokens <= 1u || pos_ + 2 > static_cast<int32_t>(max_ctx_)) {
         if (!forward_token(anchor_tok, /*compute_logits=*/true, err)) return false;
         int32_t next_tok = -1;
-        if (!sample_next(params, recent_tokens, next_tok, err, grammar)) return false;
+        if (!sample_next(params, recent_tokens, next_tok, err, grammar, tool_choice)) return false;
         out_tokens.push_back(next_tok);
         return true;
     }
@@ -2793,7 +2803,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t rem_ctx = static_cast<uint32_t>(max_ctx_ - static_cast<uint32_t>(pos_));
     const uint32_t max_V = std::min<uint32_t>({B, max_new_tokens, rem_ctx});
 
-    // 1. Grammar-Guided Forced Speculation (0.00 ms draft!) OR Stage 6A O(1) Online Suffix Automaton (SAM)
+    // 1. Grammar/ToolChoice Forced Speculation (0.00 ms draft!) OR Stage 6A O(1) Online Suffix Automaton (SAM)
     int32_t draft_ids[kMaxVerifyWindow]{};
     float draft_probs[kMaxVerifyWindow]{};
     int32_t sam_alt_ids[kMaxVerifyWindow]{};
@@ -2802,8 +2812,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     bool ngram_hit = false;
     uint32_t grammar_forced_tail_start = kMaxVerifyWindow;
     const bool has_rep_pen = (params.repetition_penalty != 1.0f);
-    bool tree_spec_enabled = !grammar_active;
-    if (!grammar_active) {
+    bool tree_spec_enabled = !constrained_active;
+    if (!constrained_active) {
         if (const char* env_ts = std::getenv("EXTENSA_TREE_SPEC")) {
             tree_spec_enabled = (std::atoi(env_ts) != 0);
         }
@@ -2825,8 +2835,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             ngram_hit = true;
             grammar_forced_tail_start = 0u;
         }
+    } else if (tc_active) {
+        const uint32_t max_forced = std::min<uint32_t>({kMaxLogitsRows - 1u, max_new_tokens - 1u, rem_ctx - 1u});
+        const auto forced = tool_choice->forced_draft_tokens(max_forced);
+        if (!forced.empty()) {
+            for (size_t i = 0; i < forced.size(); ++i) draft_ids[i] = forced[i];
+            V = static_cast<uint32_t>(forced.size()) + 1u;
+            ngram_hit = true;
+            grammar_forced_tail_start = 0u;
+        }
     }
-    if (!ngram_hit && !grammar_active && params.temperature <= 0.0f && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
+    if (!ngram_hit && !constrained_active && params.temperature <= 0.0f && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
         int32_t match_pos = -1;
         uint32_t match_len = 0u;
@@ -2980,6 +2999,29 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
             V = valid_n + 1u;
+        } else if (tc_active) {
+            const uint32_t cap_drafts = std::min<uint32_t>({kMaxLogitsRows - 1u, max_new_tokens - 1u, rem_ctx - 1u});
+            if (V > cap_drafts + 1u) V = cap_drafts + 1u;
+            auto sim_st = tool_choice->state();
+            uint32_t valid_n = 0u;
+            while (valid_n + 1u < V) {
+                if (!tool_choice->advance_state(sim_st, draft_ids[valid_n])) break;
+                ++valid_n;
+                if (!sim_st.is_constraining()) {
+                    valid_n = V - 1u;
+                    break;
+                }
+            }
+            if (sim_st.is_constraining() && valid_n < cap_drafts) {
+                const auto tail_forced = tool_choice->forced_draft_tokens_from(sim_st, cap_drafts - valid_n);
+                if (!tail_forced.empty()) {
+                    grammar_forced_tail_start = valid_n;
+                    for (int32_t fid : tail_forced) {
+                        draft_ids[valid_n++] = fid;
+                    }
+                }
+            }
+            V = valid_n + 1u;
         }
     }
 
@@ -3069,7 +3111,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const size_t base_hist_size = history_tokens_.size();
 
     // 3. Exact V-token target verification pass (linear or 2-branch tree forked at anchor!)
-    const bool use_fused_lmhead_argmax = !grammar_active && is_greedy && (V <= kMaxVerifyWindow);
+    const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && (V <= kMaxVerifyWindow);
     const bool use_fused_lmhead_topk = false;
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy,
@@ -3230,6 +3272,108 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
         if (bonus_tok < 0) {
             if (!pick_grammar_row(matched_drafts, st, bonus_tok)) return false;
+        }
+    } else if (tc_active) {
+        // Tool-Choice Forced / NameSpan Verification: GPU top-64 fast path + rare single-row full-vocab fallback!
+        constexpr uint32_t kGramTopK = 64u;
+        auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+        auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * kGramTopK;
+        if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, kGramTopK, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                     stream_, err)) {
+            return false;
+        }
+        std::vector<int32_t> tk_ids(static_cast<size_t>(V) * kGramTopK);
+        std::vector<float> tk_vals(static_cast<size_t>(V) * kGramTopK);
+        if (!cuda_copy_d2h_async(tk_ids.data(), d_tk_ids, tk_ids.size() * sizeof(int32_t), stream_, err)) return false;
+        if (!cuda_copy_d2h_async(tk_vals.data(), d_tk_vals, tk_vals.size() * sizeof(float), stream_, err)) return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+
+        auto pick_tc_row = [&](uint32_t r, const server::ToolChoiceRunner::State& st, int32_t& out_tok) -> bool {
+            if (st.phase == server::ToolChoiceRunner::Phase::Prefix) {
+                const auto f1 = tool_choice->forced_draft_tokens_from(st, 1u);
+                if (!f1.empty()) {
+                    out_tok = f1[0];
+                    ++stats_.grammar_forced_tokens;
+                    tool_choice->add_forced_tokens_emitted(1u);
+                    return true;
+                }
+            }
+            const size_t base = static_cast<size_t>(r) * kGramTopK;
+            std::vector<std::pair<float, int32_t>> allowed;
+            allowed.reserve(kGramTopK);
+            for (uint32_t i = 0u; i < kGramTopK; ++i) {
+                const int32_t tid = tk_ids[base + i];
+                if (tool_choice->is_token_allowed(st, tid)) {
+                    allowed.emplace_back(tk_vals[base + i], tid);
+                    if (params.temperature <= 0.0f) {
+                        out_tok = tid;
+                        return true;
+                    }
+                }
+            }
+            if (allowed.empty()) {
+                h_logits_.resize(S::kVocabSize);
+                if (!cuda_copy_d2h_async(h_logits_.data(), d_logits_ + static_cast<size_t>(r) * S::kVocabSize,
+                                         S::kVocabSize * sizeof(float), stream_, err)) {
+                    return false;
+                }
+                if (!cuda_stream_sync(stream_, err)) return false;
+                out_tok = tool_choice->select_best_allowed_full_vocab_state(st, h_logits_.data(), S::kVocabSize);
+                if (out_tok < 0) out_tok = S::kEosTokenId;
+                return true;
+            }
+            const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(allowed.size()), eff_k_cfg);
+            const float inv_t = 1.0f / params.temperature;
+            const float ml = allowed[0].first;
+            float probs[kGramTopK]{};
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < lim; ++i) {
+                probs[i] = std::exp((allowed[i].first - ml) * inv_t);
+                sum += probs[i];
+            }
+            const float inv_s = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(lim));
+            for (uint32_t i = 0u; i < lim; ++i) probs[i] *= inv_s;
+            uint32_t cut = lim;
+            if (params.top_p < 1.0f) {
+                float cum = 0.0f;
+                for (uint32_t i = 0u; i < lim; ++i) {
+                    cum += probs[i];
+                    if (cum >= params.top_p) { cut = i + 1u; break; }
+                }
+            }
+            float nsum = 0.0f;
+            for (uint32_t i = 0u; i < cut; ++i) nsum += probs[i];
+            float draw = ops::philox_u01(params.seed, static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r)),
+                                         ops::kPhiloxSample) * nsum;
+            out_tok = allowed[cut - 1u].second;
+            for (uint32_t i = 0u; i < cut; ++i) {
+                draw -= probs[i];
+                if (draw <= 0.0f) { out_tok = allowed[i].second; break; }
+            }
+            return true;
+        };
+
+        auto st = tool_choice->state();
+        for (uint32_t r = 0u; r < n_draft_verify; ++r) {
+            if (r >= grammar_forced_tail_start) {
+                if (!tool_choice->advance_state(st, draft_ids[r])) break;
+                ++matched_drafts;
+                ++stats_.grammar_forced_tokens;
+                tool_choice->add_forced_tokens_emitted(1u);
+                continue;
+            }
+            int32_t t_tok = -1;
+            if (!pick_tc_row(r, st, t_tok)) return false;
+            if (t_tok == draft_ids[r]) {
+                ++matched_drafts;
+                if (!tool_choice->advance_state(st, t_tok)) break;
+            } else {
+                bonus_tok = t_tok;
+                break;
+            }
+        }
+        if (bonus_tok < 0) {
+            if (!pick_tc_row(matched_drafts, st, bonus_tok)) return false;
         }
     } else if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!use_fused_lmhead_argmax) {
@@ -3519,8 +3663,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     }
     stats_.prof_dflash_verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
 
-    // 4. Stop cleanly if any accepted draft token is EOS/EOT (respecting max_new_tokens!)
+    // 4. Stop cleanly if any accepted draft token is EOS/EOT (or `</tool_call>` when disable_parallel is active)
     const int32_t* win_drafts = (win_branch == 1u) ? branch_b_ids : draft_ids;
+    const int32_t stop_tool_close_id =
+        (tool_choice != nullptr && tool_choice->is_active() && tool_choice->disable_parallel())
+            ? tool_choice->tool_call_close_id()
+            : -1;
     if (matched_drafts >= max_new_tokens) {
         matched_drafts = max_new_tokens - 1u;
     }
@@ -3529,7 +3677,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     for (uint32_t i = 0; i < matched_drafts; ++i) {
         const int32_t dt = win_drafts[i];
         out_tokens.push_back(dt);
-        if (dt == S::kEosTokenId || dt == S::kEotTokenId) {
+        if (dt == S::kEosTokenId || dt == S::kEotTokenId ||
+            (stop_tool_close_id >= 0 && dt == stop_tool_close_id)) {
             accepted = i + 1u;
             stopped_on_draft_eos = true;
             break;
@@ -3644,14 +3793,22 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
 bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       uint32_t batch,
                                       bool compute_last_logits,
-                                      std::string& err) {
+                                      std::string& err,
+                                      CancelCheck cancel,
+                                      bool* out_cancelled) {
     using S = Qwen4A3BShape;
     constexpr uint32_t kMaxMegaBatch = 4096u;
     constexpr uint32_t kDenseTile = 256u;
     constexpr uint32_t kStageHalf = 32u;
     constexpr uint32_t kMaxWavePairs = 16384u;
 
+    if (out_cancelled) *out_cancelled = false;
     if (batch == 0) return true;
+    if (cancel.is_cancelled()) {
+        if (out_cancelled) *out_cancelled = true;
+        err = "cancelled";
+        return false;
+    }
     if (batch > kMaxMegaBatch) {
         err = "forward_prefill_gpu batch exceeds kMaxMegaBatch";
         return false;
@@ -3761,6 +3918,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         // Fallback to standard chunked prefill if VRAM expert pool is tiny
         uint32_t off = 0;
         while (off < batch) {
+            if (cancel.is_cancelled()) {
+                if (out_cancelled) *out_cancelled = true;
+                err = "cancelled";
+                return false;
+            }
             const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, batch - off);
             if (!forward_chunk(token_ids + off, c, (off + c == batch) && compute_last_logits, err)) return false;
             off += c;
@@ -4618,7 +4780,23 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     return true;
 }
 
-bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool compute_last_logits, std::string& err) {
+bool Qwen4Engine::forward_batch(const int32_t* token_ids,
+                                uint32_t count,
+                                bool compute_last_logits,
+                                std::string& err,
+                                CancelCheck cancel,
+                                bool* out_cancelled) {
+    if (out_cancelled) *out_cancelled = false;
+    auto check_cancelled = [&]() -> bool {
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (check_cancelled()) return false;
+
     // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 32K + dynamic 512-token supplement otherwise!
     if (drafter_) {
         uint32_t high_toks = 0;
@@ -4646,14 +4824,19 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
         constexpr uint32_t kMaxMega = 4096u;
         uint32_t off = 0;
         while (off < count) {
+            if (check_cancelled()) return false;
             const uint32_t rem = count - off;
             const uint32_t chunk = std::min<uint32_t>(kMaxMega, rem);
             const bool is_last = (off + chunk == count);
             if (chunk >= gpu_prefill_min) {
-                if (!forward_prefill_gpu(token_ids + off, chunk, is_last && compute_last_logits, err)) return false;
+                if (!forward_prefill_gpu(token_ids + off, chunk, is_last && compute_last_logits, err,
+                                         cancel, out_cancelled)) {
+                    return false;
+                }
             } else {
                 uint32_t sub = 0;
                 while (sub < chunk) {
+                    if (check_cancelled()) return false;
                     const uint32_t c = std::min<uint32_t>(kMaxDecodeChunk, chunk - sub);
                     if (!forward_chunk(token_ids + off + sub, c, is_last && (sub + c == chunk) && compute_last_logits, err))
                         return false;
@@ -4667,6 +4850,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
 
     uint32_t off = 0;
     while (off < count) {
+        if (check_cancelled()) return false;
         const uint32_t chunk = std::min<uint32_t>(kMaxDecodeChunk, count - off);
         const bool is_last = (off + chunk == count);
         if (!forward_chunk(token_ids + off, chunk, is_last && compute_last_logits, err)) return false;
@@ -4679,10 +4863,18 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                                  uint32_t& out_cached_tokens,
                                  std::string& err,
                                  uint32_t sys_prefix_hint,
-                                 const std::vector<uint32_t>& extra_ckpt_hints) {
+                                 const std::vector<uint32_t>& extra_ckpt_hints,
+                                 CancelCheck cancel,
+                                 bool* out_cancelled) {
     out_cached_tokens = 0;
+    if (out_cancelled) *out_cancelled = false;
     if (prompt_ids.empty()) {
         err = "empty prompt";
+        return false;
+    }
+    if (cancel.is_cancelled()) {
+        if (out_cancelled) *out_cancelled = true;
+        err = "cancelled";
         return false;
     }
 
@@ -4703,16 +4895,29 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             if (bound <= start_off || bound >= prompt_ids.size()) continue;
             const bool is_sys = (bound == sys_prefix_hint);
             if (!is_sys && (bound - start_off) < 128u) continue;
+            if (cancel.is_cancelled()) {
+                if (out_cancelled) *out_cancelled = true;
+                err = "cancelled";
+                return false;
+            }
             if (!forward_batch(prompt_ids.data() + start_off,
                                static_cast<uint32_t>(bound - start_off),
-                               /*compute_last_logits=*/false, err)) {
+                               /*compute_last_logits=*/false, err, cancel, out_cancelled)) {
                 return false;
             }
             if (!save_checkpoint_entry(err)) return false;
             start_off = bound;
         }
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return false;
+        }
         const uint32_t rem = static_cast<uint32_t>(prompt_ids.size() - start_off);
-        if (!forward_batch(prompt_ids.data() + start_off, rem, /*compute_last_logits=*/true, err)) return false;
+        if (!forward_batch(prompt_ids.data() + start_off, rem, /*compute_last_logits=*/true, err,
+                           cancel, out_cancelled)) {
+            return false;
+        }
         // Snapshot the completed prompt BEFORE thinking/generation tokens diverge!
         if (rem >= 32u) {
             if (!save_checkpoint_entry(err)) return false;
@@ -4766,12 +4971,24 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                               const std::vector<int32_t>& recent_tokens,
                               int32_t& out_token,
                               std::string& err,
-                              const server::JsonGrammarRunner* grammar) {
+                              const server::JsonGrammarRunner* grammar,
+                              server::ToolChoiceRunner* tool_choice) {
     using S = Qwen4A3BShape;
     const bool grammar_active = (grammar != nullptr && grammar->is_active());
+    const bool tc_active = (!grammar_active && tool_choice != nullptr &&
+                            tool_choice->is_active() && tool_choice->is_constraining());
     if (grammar_active && grammar->is_complete()) {
         out_token = S::kEosTokenId;
         return true;
+    }
+    if (tc_active) {
+        const auto forced = tool_choice->forced_draft_tokens(1u);
+        if (!forced.empty()) {
+            out_token = forced[0];
+            ++stats_.grammar_forced_tokens;
+            tool_choice->add_forced_tokens_emitted(1u);
+            return true;
+        }
     }
     const bool has_rep_pen = (params.repetition_penalty != 1.0f);
     bool gpu_rep_pen_applied = false;
@@ -4853,6 +5070,82 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                 }
             }
             out_token = grammar->select_best_allowed_full_vocab(h_logits_.data(), S::kVocabSize);
+            return true;
+        }
+        const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(allowed.size()), eff_k);
+        const float inv_t = 1.0f / params.temperature;
+        const float max_l = allowed[0].first;
+        float probs[kGramTopK]{};
+        float sum = 0.0f;
+        for (uint32_t i = 0u; i < lim; ++i) {
+            probs[i] = std::exp((allowed[i].first - max_l) * inv_t);
+            sum += probs[i];
+        }
+        for (uint32_t i = 0u; i < lim; ++i) probs[i] /= sum;
+        uint32_t cut = lim;
+        if (params.top_p < 1.0f) {
+            float cum = 0.0f;
+            for (uint32_t i = 0u; i < lim; ++i) {
+                cum += probs[i];
+                if (cum >= params.top_p) { cut = i + 1u; break; }
+            }
+        }
+        float norm_sum = 0.0f;
+        for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
+        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_), ops::kPhiloxSample) * norm_sum;
+        for (uint32_t i = 0u; i < cut; ++i) {
+            r -= probs[i];
+            if (r <= 0.0f) {
+                out_token = allowed[i].second;
+                return true;
+            }
+        }
+        out_token = allowed[cut - 1u].second;
+        return true;
+    }
+
+    if (tc_active) {
+        constexpr uint32_t kGramTopK = 64u;
+        const uint32_t eff_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
+                                   ? std::min<uint32_t>(static_cast<uint32_t>(params.top_k), kGramTopK)
+                                   : kGramTopK;
+        std::vector<std::pair<float, int32_t>> allowed;
+        if (!has_rep_pen || gpu_rep_pen_applied) {
+            auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+            auto* d_tk_vals = d_b_tmp4096_ + kGramTopK;
+            if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, kGramTopK, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                         stream_, err)) {
+                return false;
+            }
+            int32_t h_ids[kGramTopK]{};
+            float h_vals[kGramTopK]{};
+            if (!cuda_copy_d2h_async(h_ids, d_tk_ids, kGramTopK * sizeof(int32_t), stream_, err)) return false;
+            if (!cuda_copy_d2h_async(h_vals, d_tk_vals, kGramTopK * sizeof(float), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+            for (uint32_t i = 0u; i < kGramTopK; ++i) {
+                if (tool_choice->is_token_allowed(tool_choice->state(), h_ids[i])) {
+                    allowed.emplace_back(h_vals[i], h_ids[i]);
+                    if (params.temperature <= 0.0f) {
+                        out_token = h_ids[i];
+                        return true;
+                    }
+                }
+            }
+        }
+        if (allowed.empty()) {
+            if (!copy_logits_to_host(h_logits_, err)) return false;
+            if (has_rep_pen && !gpu_rep_pen_applied) {
+                const float rp = params.repetition_penalty;
+                for (int32_t t : recent_tokens) {
+                    if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
+                        float& v = h_logits_[t];
+                        v = (v > 0.0f) ? (v / rp) : (v * rp);
+                    }
+                }
+            }
+            out_token = tool_choice->select_best_allowed_full_vocab_state(
+                tool_choice->state(), h_logits_.data(), S::kVocabSize);
+            if (out_token < 0) out_token = S::kEosTokenId;
             return true;
         }
         const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(allowed.size()), eff_k);

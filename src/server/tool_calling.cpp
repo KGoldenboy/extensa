@@ -111,9 +111,9 @@ bool each_element(std::string_view arr, F f) {
     return false;
 }
 
-std::string json_quote(std::string_view s) {
-    std::string out = "\"";
-    out.reserve(s.size() + 2);
+std::string json_escape_content(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
     for (const unsigned char c : s) {
         switch (c) {
             case '"': out += "\\\""; break;
@@ -133,8 +133,33 @@ std::string json_quote(std::string_view s) {
                 }
         }
     }
-    out += '"';
     return out;
+}
+
+std::string json_quote(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 10);
+    out.push_back('"');
+    out += json_escape_content(s);
+    out.push_back('"');
+    return out;
+}
+
+constexpr bool is_ws_char(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+constexpr std::string_view kParamEndLF = "\n</parameter>";
+constexpr std::string_view kParamEndCRLF = "\r\n</parameter>";
+
+size_t suffix_holdback_len(std::string_view s) {
+    const size_t max_len = std::min<size_t>(s.size(), kParamEndCRLF.size() - 1);
+    for (size_t len = max_len; len > 0; --len) {
+        const std::string_view suf = s.substr(s.size() - len);
+        if (suf == kParamEndCRLF.substr(0, len)) return len;
+        if (len < kParamEndLF.size() && suf == kParamEndLF.substr(0, len)) return len;
+    }
+    return 0;
 }
 
 std::string_view trim(std::string_view s) {
@@ -336,6 +361,20 @@ std::string decode_param_value(std::string_view raw, ParamType expected) {
 
 }  // namespace
 
+std::unordered_map<std::string, ParamType> extract_param_schema_types(const extensa::json::Value& params_schema) {
+    std::unordered_map<std::string, ParamType> fn_map;
+    if (!params_schema.is_object()) return fn_map;
+    const auto* props = params_schema.get("properties");
+    if (!props || !props->is_object()) return fn_map;
+    for (const auto& [pname, pschema] : props->as_object()) {
+        const ParamType pt = infer_schema_type(pschema);
+        if (pt != ParamType::Any) {
+            fn_map[pname] = pt;
+        }
+    }
+    return fn_map;
+}
+
 ToolParamSchemas extract_tool_param_schemas(const extensa::json::Value& tools_array) {
     ToolParamSchemas out;
     if (!tools_array.is_array()) return out;
@@ -349,14 +388,9 @@ ToolParamSchemas extract_tool_param_schemas(const extensa::json::Value& tools_ar
         if (!name || !name->is_string() || name->as_string().empty()) continue;
         const auto* params = fn->get("parameters");
         if (!params || !params->is_object()) continue;
-        const auto* props = params->get("properties");
-        if (!props || !props->is_object()) continue;
-        auto& fn_map = out[name->as_string()];
-        for (const auto& [pname, pschema] : props->as_object()) {
-            const ParamType pt = infer_schema_type(pschema);
-            if (pt != ParamType::Any) {
-                fn_map[pname] = pt;
-            }
+        auto fn_map = extract_param_schema_types(*params);
+        if (!fn_map.empty()) {
+            out[name->as_string()] = std::move(fn_map);
         }
     }
     return out;
@@ -534,6 +568,321 @@ bool parse_tool_calls(std::string_view text,
         pos = c + kClose.size();
     }
     return !out.empty();
+}
+
+StreamingToolCallParser::StreamingToolCallParser(const ToolParamSchemas* schemas)
+    : schemas_(schemas) {}
+
+void StreamingToolCallParser::reset_block_state() {
+    cur_fn_schema_ = nullptr;
+    cur_tool_started_ = false;
+    cur_first_param_ = true;
+    cur_string_open_ = false;
+    saw_header_cr_ = false;
+    cur_name_.clear();
+    cur_args_json_.clear();
+    tag_buf_.clear();
+    cur_key_.clear();
+    cur_param_type_ = ParamType::Any;
+    param_buf_.clear();
+}
+
+void StreamingToolCallParser::close_open_tool_truncated(std::vector<ToolStreamEvent>& out) {
+    if (!cur_tool_started_) return;
+    if (cur_string_open_) {
+        std::string tail = json_escape_content(param_buf_);
+        tail.push_back('"');
+        cur_args_json_ += tail;
+        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, std::move(tail)});
+        cur_string_open_ = false;
+        param_buf_.clear();
+    }
+    cur_args_json_.push_back('}');
+    out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, "}"});
+    out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ToolEnd, cur_idx_, {}, {}});
+    cur_tool_started_ = false;
+}
+
+void StreamingToolCallParser::begin_param_value(std::vector<ToolStreamEvent>& out) {
+    param_buf_.clear();
+    if (cur_param_type_ == ParamType::String) {
+        std::string delta = (cur_first_param_ ? std::string{} : std::string{","}) + json_quote(cur_key_) + ":\"";
+        cur_first_param_ = false;
+        cur_args_json_ += delta;
+        cur_string_open_ = true;
+        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, std::move(delta)});
+        state_ = State::InStringParam;
+    } else {
+        state_ = State::InBufferedParam;
+    }
+}
+
+void StreamingToolCallParser::on_tool_open(std::vector<ToolStreamEvent>& out) {
+    raw_text_ += "<tool_call>";
+    if (state_ != State::OutsideBlock) {
+        all_valid_ = false;
+        close_open_tool_truncated(out);
+    }
+    reset_block_state();
+    state_ = State::AwaitFunction;
+}
+
+void StreamingToolCallParser::on_text(std::string_view utf8_chunk, std::vector<ToolStreamEvent>& out) {
+    if (utf8_chunk.empty()) return;
+    raw_text_.append(utf8_chunk.data(), utf8_chunk.size());
+    process_text_internal(utf8_chunk, out);
+}
+
+void StreamingToolCallParser::process_text_internal(std::string_view chunk, std::vector<ToolStreamEvent>& out) {
+    constexpr std::string_view kFnPrefix = "<function=";
+    constexpr std::string_view kParamPrefix = "<parameter=";
+    constexpr std::string_view kFnEnd = "</function>";
+
+    size_t i = 0;
+    while (i < chunk.size()) {
+        switch (state_) {
+            case State::OutsideBlock: {
+                while (i < chunk.size()) {
+                    if (!is_ws_char(chunk[i++])) {
+                        all_valid_ = false;
+                    }
+                }
+                break;
+            }
+            case State::BlockInvalid: {
+                return;
+            }
+            case State::AwaitFunction: {
+                if (tag_buf_.empty()) {
+                    while (i < chunk.size() && is_ws_char(chunk[i])) ++i;
+                    if (i >= chunk.size()) break;
+                }
+                while (i < chunk.size()) {
+                    const char c = chunk[i++];
+                    if (tag_buf_.size() < kFnPrefix.size()) {
+                        tag_buf_.push_back(c);
+                        if (tag_buf_.back() != kFnPrefix[tag_buf_.size() - 1]) {
+                            all_valid_ = false;
+                            state_ = State::BlockInvalid;
+                            break;
+                        }
+                    } else if (c == '>') {
+                        const std::string_view name = trim(std::string_view(tag_buf_).substr(kFnPrefix.size()));
+                        if (name.empty() || name.find('\n') != kNpos || name.find('\r') != kNpos) {
+                            all_valid_ = false;
+                            state_ = State::BlockInvalid;
+                            break;
+                        }
+                        cur_name_ = std::string(name);
+                        cur_idx_ = emitted_tool_count_++;
+                        cur_tool_started_ = true;
+                        cur_first_param_ = true;
+                        cur_args_json_ = "{";
+                        cur_fn_schema_ = nullptr;
+                        if (schemas_ != nullptr) {
+                            auto it = schemas_->find(cur_name_);
+                            if (it != schemas_->end()) cur_fn_schema_ = &it->second;
+                        }
+                        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ToolStart, cur_idx_, cur_name_, {}});
+                        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, "{"});
+                        tag_buf_.clear();
+                        state_ = State::BetweenParams;
+                        break;
+                    } else {
+                        tag_buf_.push_back(c);
+                    }
+                }
+                break;
+            }
+            case State::BetweenParams: {
+                if (tag_buf_.empty()) {
+                    while (i < chunk.size() && is_ws_char(chunk[i])) ++i;
+                    if (i >= chunk.size()) break;
+                }
+                while (i < chunk.size()) {
+                    tag_buf_.push_back(chunk[i++]);
+                    const bool match_param =
+                        (tag_buf_.size() <= kParamPrefix.size() &&
+                         kParamPrefix.substr(0, tag_buf_.size()) == tag_buf_);
+                    const bool match_fn_end =
+                        (tag_buf_.size() <= kFnEnd.size() &&
+                         kFnEnd.substr(0, tag_buf_.size()) == tag_buf_);
+                    if (!match_param && !match_fn_end) {
+                        all_valid_ = false;
+                        state_ = State::BlockInvalid;
+                        break;
+                    }
+                    if (tag_buf_ == kFnEnd) {
+                        tag_buf_.clear();
+                        state_ = State::AfterFunctionEnd;
+                        break;
+                    }
+                    if (tag_buf_ == kParamPrefix) {
+                        tag_buf_.clear();
+                        state_ = State::ParamHeaderKey;
+                        break;
+                    }
+                }
+                break;
+            }
+            case State::ParamHeaderKey: {
+                while (i < chunk.size()) {
+                    const char c = chunk[i++];
+                    if (c == '\n' || c == '\r') {
+                        all_valid_ = false;
+                        state_ = State::BlockInvalid;
+                        break;
+                    }
+                    if (c == '>') {
+                        if (tag_buf_.empty()) {
+                            all_valid_ = false;
+                            state_ = State::BlockInvalid;
+                            break;
+                        }
+                        cur_key_ = std::move(tag_buf_);
+                        tag_buf_.clear();
+                        cur_param_type_ = ParamType::Any;
+                        if (cur_fn_schema_ != nullptr) {
+                            auto it = cur_fn_schema_->find(cur_key_);
+                            if (it != cur_fn_schema_->end()) cur_param_type_ = it->second;
+                        }
+                        saw_header_cr_ = false;
+                        state_ = State::ParamHeaderAfterGt;
+                        break;
+                    }
+                    tag_buf_.push_back(c);
+                }
+                break;
+            }
+            case State::ParamHeaderAfterGt: {
+                const char c = chunk[i];
+                if (!saw_header_cr_) {
+                    if (c == '\r') {
+                        saw_header_cr_ = true;
+                        ++i;
+                    } else if (c == '\n') {
+                        ++i;
+                        begin_param_value(out);
+                    } else {
+                        begin_param_value(out);
+                    }
+                } else {
+                    if (c == '\n') {
+                        ++i;
+                    }
+                    begin_param_value(out);
+                }
+                break;
+            }
+            case State::InStringParam: {
+                const std::string_view rem = chunk.substr(i);
+                const size_t prev_size = param_buf_.size();
+                param_buf_.append(rem.data(), rem.size());
+                i = chunk.size();
+
+                const size_t search_from =
+                    (prev_size > kParamEndLF.size() - 1) ? (prev_size - (kParamEndLF.size() - 1)) : 0;
+                const size_t pos = param_buf_.find(kParamEndLF, search_from);
+                if (pos != kNpos) {
+                    size_t val_end = pos;
+                    if (val_end > 0 && param_buf_[val_end - 1] == '\r') --val_end;
+                    std::string delta = json_escape_content(std::string_view(param_buf_.data(), val_end));
+                    delta.push_back('"');
+                    cur_args_json_ += delta;
+                    out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, std::move(delta)});
+                    cur_string_open_ = false;
+
+                    std::string leftover = param_buf_.substr(pos + kParamEndLF.size());
+                    param_buf_.clear();
+                    state_ = State::BetweenParams;
+                    if (!leftover.empty()) {
+                        process_text_internal(leftover, out);
+                    }
+                } else {
+                    const size_t hold = suffix_holdback_len(param_buf_);
+                    const size_t flush_len = param_buf_.size() - hold;
+                    if (flush_len > 0) {
+                        std::string delta = json_escape_content(std::string_view(param_buf_.data(), flush_len));
+                        cur_args_json_ += delta;
+                        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, std::move(delta)});
+                        param_buf_.erase(0, flush_len);
+                    }
+                }
+                break;
+            }
+            case State::InBufferedParam: {
+                const std::string_view rem = chunk.substr(i);
+                const size_t prev_size = param_buf_.size();
+                param_buf_.append(rem.data(), rem.size());
+                i = chunk.size();
+
+                const size_t search_from =
+                    (prev_size > kParamEndLF.size() - 1) ? (prev_size - (kParamEndLF.size() - 1)) : 0;
+                const size_t pos = param_buf_.find(kParamEndLF, search_from);
+                if (pos != kNpos) {
+                    size_t val_end = pos;
+                    if (val_end > 0 && param_buf_[val_end - 1] == '\r') --val_end;
+                    const std::string val_json =
+                        decode_param_value(std::string_view(param_buf_.data(), val_end), cur_param_type_);
+                    std::string delta =
+                        (cur_first_param_ ? std::string{} : std::string{","}) + json_quote(cur_key_) + ":" + val_json;
+                    cur_first_param_ = false;
+                    cur_args_json_ += delta;
+                    out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, std::move(delta)});
+
+                    std::string leftover = param_buf_.substr(pos + kParamEndLF.size());
+                    param_buf_.clear();
+                    state_ = State::BetweenParams;
+                    if (!leftover.empty()) {
+                        process_text_internal(leftover, out);
+                    }
+                }
+                break;
+            }
+            case State::AfterFunctionEnd: {
+                while (i < chunk.size()) {
+                    if (!is_ws_char(chunk[i++])) {
+                        all_valid_ = false;
+                        state_ = State::BlockInvalid;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+void StreamingToolCallParser::on_tool_close(std::vector<ToolStreamEvent>& out) {
+    raw_text_ += "</tool_call>";
+    if (state_ == State::OutsideBlock) {
+        all_valid_ = false;
+        return;
+    }
+    if (state_ == State::AfterFunctionEnd && cur_tool_started_) {
+        cur_args_json_.push_back('}');
+        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, "}"});
+        out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ToolEnd, cur_idx_, {}, {}});
+        completed_calls_.push_back(ParsedToolCall{std::move(cur_name_), std::move(cur_args_json_)});
+        reset_block_state();
+        state_ = State::OutsideBlock;
+        return;
+    }
+    all_valid_ = false;
+    close_open_tool_truncated(out);
+    reset_block_state();
+    state_ = State::OutsideBlock;
+}
+
+void StreamingToolCallParser::finish(std::vector<ToolStreamEvent>& out) {
+    if (finished_) return;
+    finished_ = true;
+    if (state_ != State::OutsideBlock) {
+        all_valid_ = false;
+        close_open_tool_truncated(out);
+        reset_block_state();
+        state_ = State::OutsideBlock;
+    }
 }
 
 }  // namespace extensa::server

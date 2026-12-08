@@ -3,9 +3,12 @@
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/stop_filter.hpp"
 #include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
@@ -19,6 +22,9 @@
 #include "extensa/ops/philox.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +33,7 @@
 #include <filesystem>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3630,9 +3637,822 @@ void test_tool_calling() {
     std::printf("[PASS] tool_calling prompt parity + control IDs + tool result reordering\n");
 }
 
+void test_streaming_tool_call_parser() {
+    using namespace extensa::server;
+
+    const auto tools_json = extensa::json::parse(R"([
+        {"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{
+            "path":{"type":"string"},
+            "content":{"type":"string"},
+            "count":{"type":"integer"},
+            "ratio":{"type":"number"},
+            "flag":{"type":"boolean"},
+            "meta":{"type":"object"},
+            "items":{"type":"array"},
+            "empty":{"type":"null"}
+        }}}},
+        {"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}
+    ])");
+    EXTENSA_ASSERT(tools_json.ok);
+    const ToolParamSchemas schemas = extract_tool_param_schemas(tools_json.value);
+
+    // Helper: run StreamingToolCallParser on a sequence of (is_open, is_close, text) steps with arbitrary chunk size
+    auto collect_stream_json = [](const std::vector<ToolStreamEvent>& evs, size_t idx) {
+        std::string s;
+        for (const auto& e : evs) {
+            if (e.index == idx && e.kind == ToolStreamEvent::Kind::ArgsDelta) s += e.json_delta;
+        }
+        return s;
+    };
+
+    // 1. Live string parameter streaming across 1-byte and 3-byte chunk boundaries, CRLF + LF + false-alarm suffix + bare \r
+    for (size_t step : {size_t{1}, size_t{3}, size_t{7}, size_t{64}}) {
+        StreamingToolCallParser p(&schemas);
+        std::vector<ToolStreamEvent> all_evs;
+        p.on_tool_open(all_evs);
+        EXTENSA_ASSERT(all_evs.empty());
+
+        const std::string body =
+            "\n<function=write>\n"
+            "<parameter=path>\nfile.txt\n</parameter>\n"
+            "<parameter=content>\nhello \"world\"\n</paramX\rkept\nline2\r\n</parameter>\n"
+            "</function>\n";
+
+        bool saw_start_early = false;
+        std::string live_args_before_close;
+        const size_t last_param_close = body.rfind("</parameter>");
+        for (size_t i = 0; i < body.size(); i += step) {
+            std::vector<ToolStreamEvent> chunk_evs;
+            p.on_text(std::string_view(body).substr(i, std::min(step, body.size() - i)), chunk_evs);
+            for (const auto& e : chunk_evs) {
+                if (e.kind == ToolStreamEvent::Kind::ToolStart && i < body.find("<parameter=")) {
+                    saw_start_early = true;
+                }
+                if (e.kind == ToolStreamEvent::Kind::ArgsDelta && i < last_param_close) {
+                    live_args_before_close += e.json_delta;
+                }
+                all_evs.push_back(e);
+            }
+        }
+        p.on_tool_close(all_evs);
+        p.finish(all_evs);
+
+        EXTENSA_ASSERT(p.emitted_any_tool() && p.all_valid() && p.tool_count() == 1);
+        EXTENSA_ASSERT(p.completed_calls().size() == 1);
+        if (step <= 3) {
+            EXTENSA_ASSERT(saw_start_early);
+            EXTENSA_ASSERT(live_args_before_close.find("hello") != std::string::npos);
+        }
+        const std::string streamed = collect_stream_json(all_evs, 0);
+        EXTENSA_ASSERT(streamed == p.completed_calls()[0].arguments_json);
+        const auto obj = extensa::json::parse(streamed);
+        EXTENSA_ASSERT_MSG(obj.ok && obj.value.is_object(), streamed.c_str());
+        EXTENSA_ASSERT(obj.value.get("path")->as_string() == "file.txt");
+        EXTENSA_ASSERT(obj.value.get("content")->as_string() == "hello \"world\"\n</paramX\rkept\nline2");
+    }
+
+    // 2. Literal "</tool_call>" inside string value + UTF-8 multibyte chars (emoji, CJK, Turkish)
+    {
+        StreamingToolCallParser p(&schemas);
+        std::vector<ToolStreamEvent> evs;
+        p.on_tool_open(evs);
+        const std::string chunks[] = {
+            "\n<function=write>\n<parameter=content>\n",
+            "const char* k = \"</tool_call>\"; ",
+            "🚀 ",
+            "你好世界 ",
+            "İstanbul",
+            "\r\n</param",
+            "eter>\n</function>\n",
+        };
+        for (const auto& c : chunks) p.on_text(c, evs);
+        p.on_tool_close(evs);
+        p.finish(evs);
+
+        EXTENSA_ASSERT(p.all_valid() && p.completed_calls().size() == 1);
+        const std::string streamed = collect_stream_json(evs, 0);
+        EXTENSA_ASSERT(streamed == p.completed_calls()[0].arguments_json);
+        const auto obj = extensa::json::parse(streamed);
+        EXTENSA_ASSERT_MSG(obj.ok && obj.value.is_object(), streamed.c_str());
+        EXTENSA_ASSERT(obj.value.get("content")->as_string() ==
+                       "const char* k = \"</tool_call>\"; 🚀 你好世界 İstanbul");
+    }
+
+    // 3. Typed non-string params (integer, number, boolean, object, array, null) + untyped RFC 8259 strict fallback
+    {
+        StreamingToolCallParser p(&schemas);
+        std::vector<ToolStreamEvent> evs;
+        p.on_tool_open(evs);
+        const std::string body =
+            "\n<function=write>\n"
+            "<parameter=count>\n4.0\n</parameter>\n"
+            "<parameter=ratio>\n-3.25\n</parameter>\n"
+            "<parameter=flag>\ntrue\n</parameter>\n"
+            "<parameter=meta>\n{\"z\": 1, \"a\": [2, 3]}\n</parameter>\n"
+            "<parameter=items>\n[\"x\", 2, false]\n</parameter>\n"
+            "<parameter=empty>\nnull\n</parameter>\n"
+            "<parameter=zip>\n01234\n</parameter>\n"
+            "<parameter=ver>\n1.\n</parameter>\n"
+            "</function>\n";
+        for (size_t i = 0; i < body.size(); i += 2) {
+            p.on_text(std::string_view(body).substr(i, std::min<size_t>(2, body.size() - i)), evs);
+        }
+        p.on_tool_close(evs);
+        p.finish(evs);
+
+        EXTENSA_ASSERT(p.all_valid() && p.completed_calls().size() == 1);
+        const std::string streamed = collect_stream_json(evs, 0);
+        EXTENSA_ASSERT(streamed == p.completed_calls()[0].arguments_json);
+        const auto obj = extensa::json::parse(streamed);
+        EXTENSA_ASSERT_MSG(obj.ok && obj.value.is_object(), streamed.c_str());
+        EXTENSA_ASSERT(obj.value.get("count")->is_int() && obj.value.get("count")->as_i64() == 4);
+        EXTENSA_ASSERT(obj.value.get("ratio")->is_double() && std::fabs(obj.value.get("ratio")->as_f64() + 3.25) < 1e-9);
+        EXTENSA_ASSERT(obj.value.get("flag")->is_bool() && obj.value.get("flag")->as_bool());
+        EXTENSA_ASSERT(obj.value.get("meta")->is_object() && obj.value.get("meta")->get("z")->as_i64() == 1);
+        EXTENSA_ASSERT(obj.value.get("items")->is_array() && obj.value.get("items")->as_array().size() == 3);
+        EXTENSA_ASSERT(obj.value.get("empty")->is_null());
+        EXTENSA_ASSERT(obj.value.get("zip")->is_string() && obj.value.get("zip")->as_string() == "01234");
+        EXTENSA_ASSERT(obj.value.get("ver")->is_string() && obj.value.get("ver")->as_string() == "1.");
+    }
+
+    // 4. Multiple tool calls + zero-arg tool
+    {
+        StreamingToolCallParser p(&schemas);
+        std::vector<ToolStreamEvent> evs;
+        p.on_tool_open(evs);
+        p.on_text("\n<function=ping>\n</function>\n", evs);
+        p.on_tool_close(evs);
+        p.on_text("\n", evs);
+        p.on_tool_open(evs);
+        p.on_text("\n<function=write>\n<parameter=path>\na.txt\n</parameter>\n</function>\n", evs);
+        p.on_tool_close(evs);
+        p.finish(evs);
+
+        EXTENSA_ASSERT(p.all_valid() && p.tool_count() == 2 && p.completed_calls().size() == 2);
+        EXTENSA_ASSERT(p.completed_calls()[0].name == "ping" && p.completed_calls()[0].arguments_json == "{}");
+        EXTENSA_ASSERT(p.completed_calls()[1].name == "write" && p.completed_calls()[1].arguments_json == R"({"path":"a.txt"})");
+        EXTENSA_ASSERT(collect_stream_json(evs, 0) == "{}");
+        EXTENSA_ASSERT(collect_stream_json(evs, 1) == R"({"path":"a.txt"})");
+    }
+
+    // 5. Malformed-before-start fallback (raw_text preserved, emitted_any_tool == false)
+    {
+        StreamingToolCallParser p(&schemas);
+        std::vector<ToolStreamEvent> evs;
+        p.on_tool_open(evs);
+        p.on_text("\nnot a valid function tag\n", evs);
+        p.on_tool_close(evs);
+        p.finish(evs);
+        EXTENSA_ASSERT(!p.emitted_any_tool() && !p.all_valid() && p.completed_calls().empty());
+        EXTENSA_ASSERT(evs.empty());
+        EXTENSA_ASSERT(p.raw_text() == "<tool_call>\nnot a valid function tag\n</tool_call>");
+    }
+
+    // 6. Cutoff at finish() mid-string-param (and after a prior completed tool call)
+    {
+        StreamingToolCallParser p(&schemas);
+        std::vector<ToolStreamEvent> evs;
+        p.on_tool_open(evs);
+        p.on_text("\n<function=ping>\n</function>\n", evs);
+        p.on_tool_close(evs);
+        p.on_tool_open(evs);
+        p.on_text("\n<function=write>\n<parameter=content>\npartial\n</pa", evs);
+        p.finish(evs);
+
+        EXTENSA_ASSERT(p.emitted_any_tool() && !p.all_valid() && p.tool_count() == 2);
+        EXTENSA_ASSERT(p.completed_calls().size() == 1 && p.completed_calls()[0].name == "ping");
+        const std::string trunc_json = collect_stream_json(evs, 1);
+        const auto obj = extensa::json::parse(trunc_json);
+        EXTENSA_ASSERT_MSG(obj.ok && obj.value.is_object(), trunc_json.c_str());
+        EXTENSA_ASSERT(obj.value.get("content")->as_string() == "partial\n</pa");
+        bool saw_end_1 = false;
+        for (const auto& e : evs) {
+            if (e.index == 1 && e.kind == ToolStreamEvent::Kind::ToolEnd) saw_end_1 = true;
+        }
+        EXTENSA_ASSERT(saw_end_1);
+    }
+
+    std::printf("[PASS] streaming_tool_call_parser (live 1B/3B split, CRLF, literal tag, types, multi, zero-arg, fallback, cutoff, UTF-8)\n");
+}
+
+void test_tool_choice_runner() {
+    using namespace extensa::server;
+
+    // 1. Tokenizer-independent tests: Auto / None / disable_parallel
+    {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::None;
+        ToolChoiceRunner runner(spec, nullptr, 248058, 248059);
+        EXTENSA_ASSERT(runner.is_active() && !runner.is_constraining());
+        EXTENSA_ASSERT(!runner.is_token_allowed(runner.state(), 248058));
+        EXTENSA_ASSERT(runner.is_token_allowed(runner.state(), 100));
+        EXTENSA_ASSERT(!runner.should_stop_after_tool());
+    }
+    {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Auto;
+        spec.disable_parallel = true;
+        ToolChoiceRunner runner(spec, nullptr, 248058, 248059);
+        runner.set_activate_after(248069);  // </think>
+        EXTENSA_ASSERT(!runner.is_active());
+        // </tool_call> inside <think> must NOT trigger saw_first_tool_close!
+        EXTENSA_ASSERT(runner.accept_token(248059));
+        EXTENSA_ASSERT(!runner.saw_first_tool_close() && !runner.should_stop_after_tool());
+        // Accepting </think> activates runner
+        EXTENSA_ASSERT(runner.accept_token(248069));
+        EXTENSA_ASSERT(runner.is_active() && !runner.should_stop_after_tool());
+        // First </tool_call> after activation triggers should_stop_after_tool()
+        EXTENSA_ASSERT(runner.accept_token(248059));
+        EXTENSA_ASSERT(runner.saw_first_tool_close() && runner.should_stop_after_tool());
+    }
+
+    // 2. Real Qwen4Tokenizer tests: Named, Required (multi-tool + prefix overlap), activate_after </think> vs immediate
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
+    }
+    if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
+        std::printf("[PASS] tool_choice_runner (basic; set EXTENSA_TEST_MODEL_DIR for tokenizer checks)\n");
+        return;
+    }
+
+    extensa::tokenizer::Qwen4Tokenizer tok;
+    std::string err;
+    EXTENSA_ASSERT_MSG(tok.load(model_dir, err), err.c_str());
+    const int32_t tc_open = tok.special_id("<tool_call>");
+    const int32_t tc_close = tok.special_id("</tool_call>");
+    const int32_t think_end = tok.special_id("</think>");
+    EXTENSA_ASSERT(tc_open >= 0 && tc_close >= 0 && think_end >= 0);
+
+    // 2a. Named forced prefix — immediate activation (effort=off)
+    {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Named;
+        spec.forced_name = "get_weather";
+        spec.disable_parallel = true;
+        ToolChoiceRunner runner(spec, &tok, tc_open, tc_close);
+        runner.set_activate_after(-1);
+        EXTENSA_ASSERT(runner.is_active() && runner.is_constraining());
+        const auto drafts = runner.forced_draft_tokens(16);
+        EXTENSA_ASSERT(!drafts.empty() && drafts[0] == tc_open);
+        std::string decoded;
+        for (int32_t id : drafts) {
+            EXTENSA_ASSERT(runner.is_token_allowed(runner.state(), id));
+            EXTENSA_ASSERT(!runner.is_token_allowed(runner.state(), id == 10 ? 11 : 10));
+            EXTENSA_ASSERT(runner.accept_token(id));
+            decoded += tok.decode_token(id);
+        }
+        EXTENSA_ASSERT(!runner.is_constraining());
+        EXTENSA_ASSERT(decoded == "<tool_call>\n<function=get_weather>\n");
+        EXTENSA_ASSERT(!runner.should_stop_after_tool());
+        EXTENSA_ASSERT(runner.accept_token(tc_close));
+        EXTENSA_ASSERT(runner.should_stop_after_tool());
+    }
+
+    // 2b. Named forced prefix — deferred activation after </think>
+    {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Named;
+        spec.forced_name = "ping";
+        ToolChoiceRunner runner(spec, &tok, tc_open, tc_close);
+        runner.set_activate_after(think_end);
+        EXTENSA_ASSERT(!runner.is_active() && runner.is_constraining());
+        EXTENSA_ASSERT(runner.forced_draft_tokens(8).empty());
+        EXTENSA_ASSERT(runner.accept_token(42));
+        EXTENSA_ASSERT(!runner.is_active());
+        EXTENSA_ASSERT(runner.accept_token(think_end));
+        EXTENSA_ASSERT(runner.is_active());
+        const auto drafts = runner.forced_draft_tokens(16);
+        EXTENSA_ASSERT(!drafts.empty() && drafts[0] == tc_open);
+    }
+
+    // 2c. Required forced prefix + NameSpan constraint + single-match forced suffix + full-vocab selection
+    {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Required;
+        spec.allowed_names = {"get_weather", "search", "search_web"};
+        ToolChoiceRunner runner(spec, &tok, tc_open, tc_close);
+        runner.set_activate_after(-1);
+        const auto pfx = runner.forced_draft_tokens(16);
+        EXTENSA_ASSERT(!pfx.empty() && pfx[0] == tc_open);
+        std::string decoded_pfx;
+        for (int32_t id : pfx) {
+            EXTENSA_ASSERT(runner.accept_token(id));
+            decoded_pfx += tok.decode_token(id);
+        }
+        EXTENSA_ASSERT(decoded_pfx == "<tool_call>\n<function=");
+        EXTENSA_ASSERT(runner.is_constraining() && runner.state().phase == ToolChoiceRunner::Phase::NameSpan);
+        // Multiple targets match empty name_buf -> no forced draft yet
+        EXTENSA_ASSERT(runner.forced_draft_tokens(8).empty());
+        // Control tokens and non-matching pieces rejected
+        EXTENSA_ASSERT(!runner.is_token_allowed(runner.state(), tc_open));
+        EXTENSA_ASSERT(!runner.is_token_allowed(runner.state(), tc_close));
+        const auto bad_ids = tok.encode("delete", false);
+        EXTENSA_ASSERT(!bad_ids.empty() && !runner.is_token_allowed(runner.state(), bad_ids[0]));
+
+        // Test full-vocab selector ignores high-logit invalid token and picks valid name prefix token
+        const auto get_ids = tok.encode("get", false);
+        EXTENSA_ASSERT(get_ids.size() == 1);
+        EXTENSA_ASSERT(runner.is_token_allowed(runner.state(), get_ids[0]));
+        std::vector<float> logits(tok.vocab_size(), -10.0f);
+        logits[static_cast<size_t>(bad_ids[0])] = 100.0f;
+        logits[static_cast<size_t>(get_ids[0])] = 5.0f;
+        const int32_t best = runner.select_best_allowed_full_vocab_state(runner.state(), logits.data(), tok.vocab_size());
+        EXTENSA_ASSERT(best == get_ids[0]);
+
+        // Accept "get" -> uniquely narrows to "get_weather>", so forced_draft_tokens completes "_weather>"!
+        EXTENSA_ASSERT(runner.accept_token(get_ids[0]));
+        EXTENSA_ASSERT(runner.is_constraining());
+        const auto tail_forced = runner.forced_draft_tokens(16);
+        EXTENSA_ASSERT(!tail_forced.empty());
+        std::string tail_str;
+        for (int32_t id : tail_forced) {
+            EXTENSA_ASSERT(runner.accept_token(id));
+            tail_str += tok.decode_token(id);
+        }
+        EXTENSA_ASSERT(tail_str == "_weather>");
+        EXTENSA_ASSERT(!runner.is_constraining());
+    }
+
+    // 2d. Required with prefix-overlapping names ("search" vs "search_web") + ">\n" completion
+    {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Required;
+        spec.allowed_names = {"search", "search_web"};
+        ToolChoiceRunner runner(spec, &tok, tc_open, tc_close);
+        runner.set_activate_after(-1);
+        for (int32_t id : runner.forced_draft_tokens(16)) EXTENSA_ASSERT(runner.accept_token(id));
+        const auto search_ids = tok.encode("search", false);
+        for (int32_t id : search_ids) EXTENSA_ASSERT(runner.accept_token(id));
+        // Still ambiguous between "search>" and "search_web>"
+        EXTENSA_ASSERT(runner.is_constraining());
+        EXTENSA_ASSERT(runner.forced_draft_tokens(8).empty());
+        const auto gt_nl = tok.encode(">\n", false);
+        EXTENSA_ASSERT(!gt_nl.empty());
+        // Accepting ">\n" (or ">") closes "search>" and exits constraining!
+        for (int32_t id : gt_nl) {
+            if (runner.is_constraining()) EXTENSA_ASSERT(runner.accept_token(id));
+        }
+        EXTENSA_ASSERT(!runner.is_constraining());
+    }
+
+    std::printf("[PASS] tool_choice_runner (Named, Required, NameSpan, overlap, </think> defer, disable_parallel, full-vocab)\n");
+}
+
+void test_anthropic_protocol() {
+    using namespace extensa::server;
+
+    AnthropicDefaults defs;
+    defs.model_id = "extensa-qwen4";
+    defs.reasoning_effort = "low";
+    defs.temperature = 0.7f;
+    defs.top_p = 0.95f;
+    defs.top_k = 40;
+
+    AnthropicRequest req;
+    std::string etype, emsg;
+
+    // 1. Validation errors: missing/non-positive max_tokens, missing/empty messages
+    EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"messages":[{"role":"user","content":"hi"}]})", defs, req, etype, emsg));
+    EXTENSA_ASSERT(etype == "invalid_request_error");
+    EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"max_tokens":0,"messages":[{"role":"user","content":"hi"}]})", defs, req, etype, emsg));
+    EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"max_tokens":-5,"messages":[{"role":"user","content":"hi"}]})", defs, req, etype, emsg));
+    EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"max_tokens":16,"messages":[]})", defs, req, etype, emsg));
+    EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"max_tokens":16,"messages":[{"role":"system","content":"x"}]})", defs, req, etype, emsg));
+
+    // 2. system string & block array + thinking modes + output_config.effort
+    {
+        const std::string body = R"({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "system": "Be concise.",
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "Hi"}]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.model == "claude-sonnet-4-5" && req.max_tokens == 512);
+        EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "off");  // disabled wins over output_config.effort
+        EXTENSA_ASSERT(req.messages.size() == 2 && req.messages[0].role == "system" && req.messages[0].content == "Be concise.");
+    }
+    {
+        const std::string body = R"({
+            "max_tokens": 256,
+            "system": [
+                {"type": "text", "text": "Part 1.", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Part 2."}
+            ],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "Hi"}]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.model == "extensa-qwen4");
+        EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "low");
+        EXTENSA_ASSERT(req.messages.size() == 2 && req.messages[0].content == "Part 1.\n\nPart 2.");
+    }
+    {
+        const std::string body = R"({
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 24000},
+            "messages": [{"role": "user", "content": "Hi"}]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "xhigh");
+    }
+    {
+        const std::string body = R"({
+            "max_tokens": 256,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "messages": [{"role": "user", "content": "Hi"}]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "low");
+    }
+
+    // 3. Full multi-turn tool_use (ordered object input) + tool_result mixed with user text + tools + tool_choice
+    {
+        const std::string body = R"({
+            "model": "claude-opus-4-6",
+            "max_tokens": 1024,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "top_k": 20,
+            "stream": true,
+            "stop_sequences": ["STOP1", "STOP2"],
+            "tools": [
+                {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "z_city": {"type": "string"},
+                            "a_days": {"type": "integer"}
+                        },
+                        "required": ["z_city"]
+                    }
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "get_weather", "disable_parallel_tool_use": true},
+            "messages": [
+                {"role": "user", "content": "Weather in Istanbul?"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Need weather tool."},
+                    {"type": "redacted_thinking", "data": "abc"},
+                    {"type": "text", "text": "Checking..."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"z_city": "Istanbul", "a_days": 3}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Also check tomorrow."},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": false, "content": [
+                        {"type": "text", "text": "Sunny 22C"},
+                        {"type": "text", "text": "Wind 5kt"}
+                    ]}
+                ]}
+            ]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.stream && req.stop_sequences.size() == 2 && req.stop_sequences[0] == "STOP1");
+        EXTENSA_ASSERT(req.tool_choice.type == AnthropicToolChoiceType::Tool &&
+                       req.tool_choice.name == "get_weather" && req.tool_choice.disable_parallel_tool_use);
+        EXTENSA_ASSERT(req.tool_names.size() == 1 && req.tool_names[0] == "get_weather");
+        EXTENSA_ASSERT(req.chat_opts.tools.size() == 1);
+        // Key order in input_schema preserved ("z_city" before "a_days")
+        EXTENSA_ASSERT(req.chat_opts.tools[0].find("\"z_city\"") < req.chat_opts.tools[0].find("\"a_days\""));
+        EXTENSA_ASSERT(req.tool_schemas.at("get_weather").at("z_city") == ParamType::String);
+        EXTENSA_ASSERT(req.tool_schemas.at("get_weather").at("a_days") == ParamType::Integer);
+
+        // Messages: user, assistant, tool (emitted before interleaved user text!), user
+        EXTENSA_ASSERT(req.messages.size() == 4);
+        EXTENSA_ASSERT(req.messages[1].role == "assistant" &&
+                       req.messages[1].reasoning_content == "Need weather tool." &&
+                       req.messages[1].content == "Checking..." &&
+                       req.messages[1].tool_calls.size() == 1 &&
+                       req.messages[1].tool_calls[0].id == "toolu_1" &&
+                       req.messages[1].tool_calls[0].args.size() == 2 &&
+                       req.messages[1].tool_calls[0].args[0].first == "z_city" &&
+                       req.messages[1].tool_calls[0].args[0].second == "Istanbul" &&
+                       req.messages[1].tool_calls[0].args[1].first == "a_days" &&
+                       req.messages[1].tool_calls[0].args[1].second == "3");
+        EXTENSA_ASSERT(req.messages[2].role == "tool" && req.messages[2].tool_call_id == "toolu_1" &&
+                       req.messages[2].content == "Sunny 22C\nWind 5kt");
+        EXTENSA_ASSERT(req.messages[3].role == "user" && req.messages[3].content == "Also check tomorrow.");
+    }
+
+    // 4. tool_choice none / any / validation errors
+    {
+        const std::string tc_none = R"({
+            "max_tokens": 32,
+            "tools": [{"name":"t","input_schema":{"type":"object"}}],
+            "tool_choice": {"type": "none"},
+            "messages": [{"role": "user", "content": "hi"}]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(tc_none, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.tool_choice.type == AnthropicToolChoiceType::None);
+        EXTENSA_ASSERT(req.chat_opts.tools.empty() && req.tool_names.empty());
+
+        const std::string tc_any_ok = R"({
+            "max_tokens": 32,
+            "tools": [{"name":"t","input_schema":{"type":"object"}}],
+            "tool_choice": {"type": "any"},
+            "messages": [{"role": "user", "content": "hi"}]
+        })";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(tc_any_ok, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.tool_choice.type == AnthropicToolChoiceType::Any);
+
+        // Errors: any with no tools, tool with unknown name
+        EXTENSA_ASSERT(!parse_anthropic_messages_request(
+            R"({"max_tokens":32,"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]})",
+            defs, req, etype, emsg));
+        EXTENSA_ASSERT(!parse_anthropic_messages_request(
+            R"({"max_tokens":32,"tools":[{"name":"t","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"missing"},"messages":[{"role":"user","content":"hi"}]})",
+            defs, req, etype, emsg));
+    }
+
+    // 5. Non-streaming JSON response + error JSON formatting
+    {
+        const std::string err_json = format_anthropic_error("authentication_error", "bad key");
+        const auto ep = extensa::json::parse(err_json);
+        EXTENSA_ASSERT(ep.ok && ep.value.get("type")->as_string() == "error" &&
+                       ep.value.get("error")->get("type")->as_string() == "authentication_error" &&
+                       ep.value.get("error")->get("message")->as_string() == "bad key");
+
+        AnthropicResponseData resp;
+        resp.id = "msg_test_1";
+        resp.model = "extensa-qwen4";
+        resp.thinking = "Let me check.";
+        resp.text = "Calling tool.";
+        resp.tool_uses.push_back({"toolu_0", "get_weather", R"({"city":"Istanbul","days":3})"});
+        resp.stop_reason = "tool_use";
+        resp.usage = {120, 45, 80, 0};
+
+        const std::string json_str = format_anthropic_response(resp);
+        const auto rp = extensa::json::parse(json_str);
+        EXTENSA_ASSERT_MSG(rp.ok && rp.value.is_object(), json_str.c_str());
+        EXTENSA_ASSERT(rp.value.get("id")->as_string() == "msg_test_1");
+        EXTENSA_ASSERT(rp.value.get("type")->as_string() == "message");
+        EXTENSA_ASSERT(rp.value.get("role")->as_string() == "assistant");
+        EXTENSA_ASSERT(rp.value.get("stop_reason")->as_string() == "tool_use");
+        EXTENSA_ASSERT(rp.value.get("stop_sequence")->is_null());
+        const auto& content = rp.value.get("content")->as_array();
+        EXTENSA_ASSERT(content.size() == 3);
+        EXTENSA_ASSERT(content[0].get("type")->as_string() == "thinking" && content[0].get("thinking")->as_string() == "Let me check.");
+        EXTENSA_ASSERT(content[1].get("type")->as_string() == "text" && content[1].get("text")->as_string() == "Calling tool.");
+        EXTENSA_ASSERT(content[2].get("type")->as_string() == "tool_use" &&
+                       content[2].get("id")->as_string() == "toolu_0" &&
+                       content[2].get("name")->as_string() == "get_weather" &&
+                       content[2].get("input")->is_object() &&
+                       content[2].get("input")->get("city")->as_string() == "Istanbul" &&
+                       content[2].get("input")->get("days")->as_i64() == 3);
+        EXTENSA_ASSERT(rp.value.get("usage")->get("input_tokens")->as_i64() == 120 &&
+                       rp.value.get("usage")->get("output_tokens")->as_i64() == 45 &&
+                       rp.value.get("usage")->get("cache_read_input_tokens")->as_i64() == 80);
+    }
+
+    // 6. Full AnthropicSseFormatter event sequence
+    {
+        AnthropicSseFormatter sse;
+        std::string stream_out;
+        stream_out += sse.message_start("msg_sse_1", "extensa-qwen4", {100, 0, 50, 0});
+        stream_out += sse.thinking_delta("Step 1. ");
+        stream_out += sse.thinking_delta("Step 2.");
+        stream_out += sse.text_delta("Hello ");
+        stream_out += sse.text_delta("world");
+        stream_out += sse.tool_use_start("toolu_0", "get_weather");
+        stream_out += sse.tool_use_delta("{\"city\":");
+        stream_out += sse.tool_use_delta("\"Istanbul\"}");
+        stream_out += sse.close_current_block();
+        stream_out += sse.finish("tool_use", {100, 33, 50, 0});
+
+        // Parse every SSE frame ("event: X\ndata: Y\n\n")
+        struct Frame { std::string event; extensa::json::Value data; };
+        std::vector<Frame> frames;
+        size_t pos = 0;
+        while (pos < stream_out.size()) {
+            const size_t sep = stream_out.find("\n\n", pos);
+            EXTENSA_ASSERT(sep != std::string::npos);
+            const std::string block = stream_out.substr(pos, sep - pos);
+            pos = sep + 2;
+            const size_t nl = block.find('\n');
+            EXTENSA_ASSERT(nl != std::string::npos);
+            EXTENSA_ASSERT(block.rfind("event: ", 0) == 0);
+            EXTENSA_ASSERT(block.substr(nl + 1, 6) == "data: ");
+            const std::string ev_name = block.substr(7, nl - 7);
+            const std::string data_str = block.substr(nl + 7);
+            const auto jp = extensa::json::parse(data_str);
+            EXTENSA_ASSERT_MSG(jp.ok && jp.value.is_object(), data_str.c_str());
+            EXTENSA_ASSERT(jp.value.get("type")->as_string() == ev_name);
+            frames.push_back({ev_name, jp.value});
+        }
+
+        // Exact expected event sequence:
+        // 0: message_start
+        // 1: content_block_start (idx 0, thinking)
+        // 2: content_block_delta (idx 0, thinking_delta)
+        // 3: content_block_delta (idx 0, thinking_delta)
+        // 4: content_block_stop  (idx 0)
+        // 5: content_block_start (idx 1, text)
+        // 6: content_block_delta (idx 1, text_delta)
+        // 7: content_block_delta (idx 1, text_delta)
+        // 8: content_block_stop  (idx 1)
+        // 9: content_block_start (idx 2, tool_use)
+        // 10: content_block_delta (idx 2, input_json_delta)
+        // 11: content_block_delta (idx 2, input_json_delta)
+        // 12: content_block_stop  (idx 2)
+        // 13: message_delta (stop_reason="tool_use", output_tokens=33)
+        // 14: message_stop
+        EXTENSA_ASSERT(frames.size() == 15);
+        EXTENSA_ASSERT(frames[0].event == "message_start" &&
+                       frames[0].data.get("message")->get("id")->as_string() == "msg_sse_1");
+        EXTENSA_ASSERT(frames[1].event == "content_block_start" && frames[1].data.get("index")->as_i64() == 0 &&
+                       frames[1].data.get("content_block")->get("type")->as_string() == "thinking");
+        EXTENSA_ASSERT(frames[2].event == "content_block_delta" && frames[2].data.get("delta")->get("type")->as_string() == "thinking_delta");
+        EXTENSA_ASSERT(frames[4].event == "content_block_stop" && frames[4].data.get("index")->as_i64() == 0);
+        EXTENSA_ASSERT(frames[5].event == "content_block_start" && frames[5].data.get("index")->as_i64() == 1 &&
+                       frames[5].data.get("content_block")->get("type")->as_string() == "text");
+        EXTENSA_ASSERT(frames[8].event == "content_block_stop" && frames[8].data.get("index")->as_i64() == 1);
+        EXTENSA_ASSERT(frames[9].event == "content_block_start" && frames[9].data.get("index")->as_i64() == 2 &&
+                       frames[9].data.get("content_block")->get("type")->as_string() == "tool_use" &&
+                       frames[9].data.get("content_block")->get("id")->as_string() == "toolu_0");
+        EXTENSA_ASSERT(frames[10].event == "content_block_delta" &&
+                       frames[10].data.get("delta")->get("type")->as_string() == "input_json_delta" &&
+                       frames[10].data.get("delta")->get("partial_json")->as_string() == "{\"city\":");
+        EXTENSA_ASSERT(frames[12].event == "content_block_stop" && frames[12].data.get("index")->as_i64() == 2);
+        EXTENSA_ASSERT(frames[13].event == "message_delta" &&
+                       frames[13].data.get("delta")->get("stop_reason")->as_string() == "tool_use" &&
+                       frames[13].data.get("delta")->get("stop_sequence")->is_null() &&
+                       frames[13].data.get("usage")->get("output_tokens")->as_i64() == 33);
+        EXTENSA_ASSERT(frames[14].event == "message_stop");
+        EXTENSA_ASSERT(!sse.has_open_block() && sse.next_block_index() == 3);
+
+        // Verify stop_sequence serialization in finish()
+        AnthropicSseFormatter sse2;
+        const std::string fin = sse2.finish("stop_sequence", {10, 5, 0, 0}, "END_TAG", true);
+        EXTENSA_ASSERT(fin.find("\"stop_sequence\":\"END_TAG\"") != std::string::npos);
+    }
+
+    std::printf("[PASS] anthropic_protocol (parse, thinking/effort, tool_use/tool_result, tool_choice, JSON & SSE formatter)\n");
+}
+
+void test_http_transport_helpers() {
+    using namespace extensa::server;
+
+    // 1. Transfer-Encoding: chunked decoder (multi-chunk, hex upper/lower, extensions, trailers, malformed, size cap)
+    {
+        std::string out, err;
+        size_t consumed = 0;
+        const std::string raw =
+            "5;ext=1\r\nHello\r\n"
+            "a\r\n, chunked \r\n"
+            "6\r\nworld!\r\n"
+            "0\r\nX-Trailer: ok\r\n\r\n";
+        const auto st = decode_chunked_body(raw, out, 1024, &consumed, &err);
+        EXTENSA_ASSERT_MSG(st == HttpReadStatus::Ok, err.c_str());
+        EXTENSA_ASSERT(out == "Hello, chunked world!" && consumed == raw.size());
+
+        // Zero-length body
+        EXTENSA_ASSERT(decode_chunked_body("0\r\n\r\n", out, 1024, &consumed) == HttpReadStatus::Ok &&
+                       out.empty() && consumed == 5);
+        // Incomplete cases
+        EXTENSA_ASSERT(decode_chunked_body("5\r\nHel", out, 1024) == HttpReadStatus::Incomplete);
+        EXTENSA_ASSERT(decode_chunked_body("5\r\nHello\r", out, 1024) == HttpReadStatus::Incomplete);
+        EXTENSA_ASSERT(decode_chunked_body("0\r\n", out, 1024) == HttpReadStatus::Incomplete);
+        // Malformed cases
+        EXTENSA_ASSERT(decode_chunked_body("zz\r\nhi\r\n0\r\n\r\n", out, 1024) == HttpReadStatus::BadRequest);
+        EXTENSA_ASSERT(decode_chunked_body("5\r\nHelloXX0\r\n\r\n", out, 1024) == HttpReadStatus::BadRequest);
+        // PayloadTooLarge (normal + overflow guard)
+        EXTENSA_ASSERT(decode_chunked_body("10\r\n0123456789abcdef\r\n0\r\n\r\n", out, 8) == HttpReadStatus::PayloadTooLarge);
+        EXTENSA_ASSERT(decode_chunked_body("ffffffffffffffff\r\n", out, 1024) == HttpReadStatus::PayloadTooLarge);
+    }
+
+    // 2. parse_http_headers & is_http_authorized (x-api-key + Bearer)
+    {
+        HttpRequest req;
+        std::string err;
+        const std::string hdrs =
+            "POST /v1/messages?beta=true HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8087\r\n"
+            "X-Api-Key: secret-123\r\n"
+            "Anthropic-Version: 2023-06-01\r\n"
+            "Anthropic-Beta: prompt-caching-2024-07-31\r\n"
+            "Transfer-Encoding: gzip, chunked\r\n"
+            "Expect: 100-continue";
+        EXTENSA_ASSERT_MSG(parse_http_headers(hdrs, req, &err), err.c_str());
+        EXTENSA_ASSERT(req.method == "POST" && req.path == "/v1/messages" && req.http_version == "HTTP/1.1");
+        EXTENSA_ASSERT(req.x_api_key == "secret-123" && req.anthropic_version == "2023-06-01" &&
+                       req.anthropic_beta == "prompt-caching-2024-07-31");
+        EXTENSA_ASSERT(req.chunked && req.expect_continue);
+
+        ServerConfig cfg;
+        EXTENSA_ASSERT(is_http_authorized(req, cfg));  // auth off
+        cfg.api_key = "secret-123";
+        EXTENSA_ASSERT(is_http_authorized(req, cfg));  // x-api-key match
+        req.x_api_key = "secret-124";
+        EXTENSA_ASSERT(!is_http_authorized(req, cfg));
+        req.authorization = "bearer secret-123";
+        EXTENSA_ASSERT(is_http_authorized(req, cfg));  // Bearer match (case-insensitive scheme)
+        req.authorization = "Bearer secret-12";
+        EXTENSA_ASSERT(!is_http_authorized(req, cfg));
+
+        // Malformed headers
+        HttpRequest bad;
+        EXTENSA_ASSERT(!parse_http_headers("BADLINE", bad));
+        EXTENSA_ASSERT(!parse_http_headers("POST /x HTTP/1.1\r\nContent-Length: abc", bad));
+        EXTENSA_ASSERT(!parse_http_headers("POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6", bad));
+    }
+
+    // 3. Socketpair tests: Expect: 100-continue, chunked read_http_request, 413 without 100-continue, is_client_disconnected
+    {
+        int fds[2] = {-1, -1};
+        EXTENSA_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        EXTENSA_ASSERT(!is_client_disconnected(fds[0]));
+
+        std::string continue_reply;
+        std::thread cli([&]() {
+            const std::string h =
+                "POST /v1/messages HTTP/1.1\r\n"
+                "Content-Length: 13\r\n"
+                "Expect: 100-continue\r\n\r\n";
+            EXTENSA_ASSERT(::send(fds[1], h.data(), h.size(), 0) == static_cast<ssize_t>(h.size()));
+            char buf[64]{};
+            const ssize_t n = ::recv(fds[1], buf, sizeof(buf), 0);
+            if (n > 0) continue_reply.assign(buf, static_cast<size_t>(n));
+            const std::string body = "{\"hello\":123}";
+            EXTENSA_ASSERT(::send(fds[1], body.data(), body.size(), 0) == static_cast<ssize_t>(body.size()));
+        });
+        HttpRequest req;
+        std::string err;
+        const auto st = read_http_request(fds[0], req, /*idle_timeout_ms=*/5000, /*max_body_bytes=*/1024, &err);
+        cli.join();
+        EXTENSA_ASSERT_MSG(st == HttpReadStatus::Ok, err.c_str());
+        EXTENSA_ASSERT(continue_reply == "HTTP/1.1 100 Continue\r\n\r\n");
+        EXTENSA_ASSERT(req.body == "{\"hello\":123}");
+        ::close(fds[1]);
+        EXTENSA_ASSERT(is_client_disconnected(fds[0]));
+        ::close(fds[0]);
+    }
+    {
+        // Oversized Content-Length + Expect: 100-continue -> immediate PayloadTooLarge without sending 100 Continue
+        int fds[2] = {-1, -1};
+        EXTENSA_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        const std::string h =
+            "POST /v1/messages HTTP/1.1\r\n"
+            "Content-Length: 2048\r\n"
+            "Expect: 100-continue\r\n\r\n";
+        EXTENSA_ASSERT(::send(fds[1], h.data(), h.size(), 0) == static_cast<ssize_t>(h.size()));
+        HttpRequest req;
+        const auto st = read_http_request(fds[0], req, /*idle_timeout_ms=*/2000, /*max_body_bytes=*/128);
+        EXTENSA_ASSERT(st == HttpReadStatus::PayloadTooLarge && req.path == "/v1/messages");
+        ::close(fds[0]);
+        ::close(fds[1]);
+    }
+    {
+        // Chunked request streamed in tiny pieces over socketpair
+        int fds[2] = {-1, -1};
+        EXTENSA_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        std::thread cli([&]() {
+            const std::string full =
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Transfer-Encoding: chunked\r\n\r\n"
+                "4\r\n{\"a\"\r\n"
+                "3\r\n:1}\r\n"
+                "0\r\n\r\n";
+            for (size_t i = 0; i < full.size(); i += 5) {
+                const size_t n = std::min<size_t>(5, full.size() - i);
+                EXTENSA_ASSERT(::send(fds[1], full.data() + i, n, 0) == static_cast<ssize_t>(n));
+            }
+        });
+        HttpRequest req;
+        const auto st = read_http_request(fds[0], req, /*idle_timeout_ms=*/5000, /*max_body_bytes=*/1024);
+        cli.join();
+        EXTENSA_ASSERT(st == HttpReadStatus::Ok && req.chunked && req.body == "{\"a\":1}");
+        ::close(fds[0]);
+        ::close(fds[1]);
+    }
+
+    // 4. StopSequenceFilter::matched() / matched_stop()
+    {
+        StopSequenceFilter sf({"STOP_B", "STOP_A"});
+        EXTENSA_ASSERT(!sf.matched());
+        std::string emit;
+        EXTENSA_ASSERT(!sf.push("hello ST", emit) && emit == "hello ");
+        EXTENSA_ASSERT(sf.push("OP_A world", emit) && emit.empty());
+        EXTENSA_ASSERT(sf.matched() && sf.matched_stop() == "STOP_A");
+    }
+
+    std::printf("[PASS] http_transport_helpers (chunked, auth Bearer+x-api-key, 100-continue, 413, disconnect, stop_filter)\n");
+}
+
 int main() {
     test_json();
     test_tool_calling();
+    test_streaming_tool_call_parser();
+    test_tool_choice_runner();
+    test_anthropic_protocol();
+    test_http_transport_helpers();
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
     test_stage1_fixes();

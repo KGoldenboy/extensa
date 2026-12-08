@@ -21,6 +21,8 @@ public:
     }
 
     bool empty() const { return stops_.empty(); }
+    bool matched() const { return matched_; }
+    const std::string& matched_stop() const { return matched_stop_; }
 
     // Feeds a valid UTF-8 chunk. Appends safe-to-emit text to `out_emit`.
     // Returns true if a stop sequence was matched (caller should emit `out_emit` and stop).
@@ -33,14 +35,18 @@ public:
         pending_.append(chunk.data(), chunk.size());
 
         size_t best_pos = std::string::npos;
-        for (const auto& s : stops_) {
-            const size_t pos = pending_.find(s);
+        size_t best_idx = 0;
+        for (size_t i = 0; i < stops_.size(); ++i) {
+            const size_t pos = pending_.find(stops_[i]);
             if (pos != std::string::npos && pos < best_pos) {
                 best_pos = pos;
+                best_idx = i;
             }
         }
         if (best_pos != std::string::npos) {
             out_emit.assign(pending_, 0, best_pos);
+            matched_stop_ = stops_[best_idx];
+            matched_ = true;
             pending_.clear();
             return true;
         }
@@ -77,6 +83,8 @@ public:
 private:
     std::vector<std::string> stops_;
     std::string pending_;
+    std::string matched_stop_;
+    bool matched_{false};
 };
 
 }  // namespace extensa::server

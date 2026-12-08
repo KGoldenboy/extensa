@@ -33,6 +33,7 @@ MODEL_SOURCES = {
     "qwen4_moe": {
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
+            "src/models/qwen4_moe/lora.cpp",
             "src/models/qwen4_moe/weights.cpp",
             "src/models/qwen4_moe/vision.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
@@ -40,6 +41,7 @@ MODEL_SOURCES = {
         ],
         "cu": [
             "src/models/qwen4_moe/ops.cu",
+            "src/models/qwen4_moe/lora_ops.cu",
             "src/models/qwen4_moe/vision_ops.cu",
             "src/models/qwen4_moe/dflash2_ops.cu",
         ],

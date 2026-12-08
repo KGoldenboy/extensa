@@ -1,6 +1,7 @@
 #include "extensa/models/qwen4_moe/weights.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -50,6 +51,16 @@ struct StagingUploader {
     VramArena& vram;
     VramArena& staging;
     bool dense_bf16{false};
+    LoraAdapter* lora{nullptr};
+
+    bool maybe_merge_lora(uint16_t* d_bf16,
+                          const std::string& tensor_name,
+                          uint32_t rows,
+                          uint32_t cols,
+                          std::string& err) {
+        if (lora == nullptr || !lora->is_loaded()) return true;
+        return lora->maybe_merge_gpu(d_bf16, tensor_name, rows, cols, staging, /*stream=*/nullptr, err);
+    }
 
     bool load_bf16_raw(const std::string& name, uint16_t*& out_dev, std::string& err) {
         const TensorInfo* t = ar.find(name);
@@ -61,7 +72,15 @@ struct StagingUploader {
         const uint8_t* ptr = ar.tensor_ptr(*t, err);
         if (!ptr) return false;
         out_dev = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-        return cuda_copy_h2d(out_dev, ptr, t->nbytes, err);
+        if (!cuda_copy_h2d(out_dev, ptr, t->nbytes, err)) return false;
+        if (lora != nullptr && lora->is_loaded() && t->shape.size() == 2) {
+            staging.reset();
+            if (!maybe_merge_lora(out_dev, name, static_cast<uint32_t>(t->shape[0]),
+                                  static_cast<uint32_t>(t->shape[1]), err)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool load_f32_vec(const std::string& name, F32Transform xform, float*& out_dev, std::string& err) {
@@ -107,12 +126,18 @@ struct StagingUploader {
         out.cols = expected_cols;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-            return cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err);
+            if (!cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
+            if (lora != nullptr && lora->is_loaded()) {
+                staging.reset();
+                if (!maybe_merge_lora(out.bf16_ref, name, expected_rows, expected_cols, err)) return false;
+            }
+            return true;
         }
 
         staging.reset();
-        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
         if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
         out.row_scales = static_cast<float*>(vram.alloc(out.scale_bytes(), 256));
@@ -133,8 +158,9 @@ struct StagingUploader {
         if (!ptr) return false;
 
         staging.reset();
-        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
         if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.rows = expected_rows;
         out.cols = expected_cols;
@@ -162,12 +188,18 @@ struct StagingUploader {
         out.cols = expected_cols;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-            return cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err);
+            if (!cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
+            if (lora != nullptr && lora->is_loaded()) {
+                staging.reset();
+                if (!maybe_merge_lora(out.bf16_ref, name, expected_rows, expected_cols, err)) return false;
+            }
+            return true;
         }
 
         staging.reset();
-        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
         if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.blocks = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
         out.row_scales = static_cast<float*>(vram.alloc(out.row_scale_bytes(), 256));
@@ -240,11 +272,25 @@ bool Qwen4Weights::load(const std::string& model_dir,
     using Clock = std::chrono::steady_clock;
 
     this->model_dir = model_dir;
+    lora_loaded = false;
+    lora_rank = 0;
+    lora_alpha = 0.0f;
+    lora_effective_scale = 0.0f;
+    lora_merged_pairs = 0;
+    lora_total_pairs = 0;
+    lora_merge_sec = 0.0;
+    lora_base_model.clear();
+
     if (!load_config(model_dir, config, err)) return false;
     std::string mismatch;
     if (!config.matches_a3b_shape(mismatch)) {
         err = "config does not match Qwen4-35B-A3B shape: " + mismatch;
         return false;
+    }
+
+    LoraAdapter lora;
+    if (!lora_dir.empty()) {
+        if (!lora.load(lora_dir, lora_scale, err)) return false;
     }
 
     SafeTensorsArchive ar;
@@ -253,6 +299,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
     const bool dense_bf16 =
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
     const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
+    const uint64_t lora_staging_bytes =
+        lora.is_loaded() ? std::max<uint64_t>(4ull << 20, align_up(lora.max_ab_bytes() + 512, 4096)) : 0ull;
 
     // Upfront VRAM & host RAM checks so tight laptops get an actionable error instead of raw OOM/SIGKILL.
     {
@@ -262,7 +310,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
             return std::string(buf);
         };
         const uint64_t staging_bytes =
-            dense_bf16 ? 0ull : (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096);
+            dense_bf16 ? lora_staging_bytes
+                       : (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096 + lora_staging_bytes);
         const uint64_t min_vram_load = plan.dense_vram_bytes + staging_bytes;
         const uint64_t min_vram_run = plan.dense_vram_bytes + plan.gdn_state_vram_bytes +
                                       plan.qsa_kv_vram_bytes + plan.workspace_vram_bytes + extra_vram_reserve_bytes;
@@ -385,6 +434,12 @@ bool Qwen4Weights::load(const std::string& model_dir,
         }
         host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
         if (!ar.read_tensor(*emb, host_embed_tokens.data(), err)) return false;
+        if (lora.is_loaded()) {
+            if (!lora.maybe_merge_cpu(host_embed_tokens.data(), "model.language_model.embed_tokens.weight",
+                                      S::kVocabSize, S::kHiddenSize, err)) {
+                return false;
+            }
+        }
     }
 
     // 3. Allocate dense VRAM arena + temporary BF16 staging buffer (~972 MiB, freed right after dense load)
@@ -393,10 +448,13 @@ bool Qwen4Weights::load(const std::string& model_dir,
     {
         VramArena staging;
         if (!dense_bf16) {
-            const uint64_t max_bf16_bytes = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096;
+            const uint64_t max_bf16_bytes =
+                static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096 + lora_staging_bytes;
             if (!staging.init(max_bf16_bytes, err)) return false;
+        } else if (lora.is_loaded()) {
+            if (!staging.init(lora_staging_bytes, err)) return false;
         }
-        StagingUploader up{ar, dense_vram, staging, dense_bf16};
+        StagingUploader up{ar, dense_vram, staging, dense_bf16, lora.is_loaded() ? &lora : nullptr};
 
         auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
             if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
@@ -462,6 +520,23 @@ bool Qwen4Weights::load(const std::string& model_dir,
         if (!load_hc("model.language_model.hyper_connection_mixer", false, final_hc_mixer)) return false;
         if (!up.load_q6_quant("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head, err)) return false;
         if (!cuda_sync(err)) return false;
+        if (lora.is_loaded()) {
+            if (!lora.verify_all_applied(err)) return false;
+            lora_loaded = true;
+            lora_rank = lora.config().r;
+            lora_alpha = lora.config().lora_alpha;
+            lora_effective_scale = lora.default_effective_scale();
+            lora_merged_pairs = static_cast<uint32_t>(lora.applied_count());
+            lora_total_pairs = static_cast<uint32_t>(lora.pair_count());
+            lora_merge_sec = lora.merge_sec();
+            lora_base_model = lora.config().base_model_name_or_path;
+            lora.close();
+            std::fprintf(stderr,
+                         "[extensa] lora=%s r=%u alpha=%.4g scale=%.4g merged=%u/%u in %.2fs\n",
+                         lora_dir.c_str(), lora_rank, static_cast<double>(lora_alpha),
+                         static_cast<double>(lora_effective_scale),
+                         lora_merged_pairs, lora_total_pairs, lora_merge_sec);
+        }
     }  // staging VRAM (~972 MiB) released here!
     // Drop dense-weight shard mmaps & page cache BEFORE allocating the 16.9 GiB host expert arena.
     for (uint32_t s = 0; s < ar.shards().size(); ++s) {

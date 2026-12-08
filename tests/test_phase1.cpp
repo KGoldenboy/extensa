@@ -17,6 +17,7 @@
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #endif
@@ -5625,6 +5626,389 @@ void test_qwen4_vision_and_multimodal() {
     std::printf("[PASS] qwen4_vision_and_multimodal (PNG/JPEG/PPM/BMP, smart_resize, 3D mRoPE, ViT CUDA parity, OpenAI+Anthropic)\n");
 }
 
+void test_qwen4_lora_config_and_synthetic_merge() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    namespace fs = std::filesystem;
+
+    auto bf16_to_f32_local = [](uint16_t b) -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto f32_to_bf16_rn_local = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        if ((u & 0x7F800000u) == 0x7F800000u) {
+            if ((u & 0x007FFFFFu) != 0u) u |= 0x00400000u;
+            return static_cast<uint16_t>(u >> 16);
+        }
+        const uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto f32_to_f16_rn_local = [](float f) -> uint16_t {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, sizeof(x));
+        const uint32_t sign = (x >> 16) & 0x8000u;
+        int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x007FFFFFu;
+        if (exp <= 0) {
+            if (exp < -10) return static_cast<uint16_t>(sign);
+            mant |= 0x00800000u;
+            const uint32_t shift = static_cast<uint32_t>(14 - exp);
+            const uint32_t half_bit = 1u << (shift - 1u);
+            const uint32_t lsb = (mant >> shift) & 1u;
+            const uint32_t rounded = (mant + half_bit - 1u + lsb) >> shift;
+            return static_cast<uint16_t>(sign | rounded);
+        }
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        const uint32_t lsb = (mant >> 13) & 1u;
+        mant += 0x0FFFu + lsb;
+        if (mant & 0x00800000u) {
+            mant = 0;
+            ++exp;
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    };
+    auto bf16_ulp_diff = [](uint16_t a, uint16_t b) -> int32_t {
+        auto ord = [](uint16_t bits) -> int32_t {
+            if ((bits & 0x7FFFu) == 0u) return 0;
+            return (bits & 0x8000u) ? -static_cast<int32_t>(bits & 0x7FFFu) : static_cast<int32_t>(bits);
+        };
+        return std::abs(ord(a) - ord(b));
+    };
+
+    // 1. adapter_config.json parser & fail-fast validation checks
+    {
+        std::string err;
+        LoraConfig cfg;
+        auto ok_json = json::parse(R"({
+            "peft_type": "LORA",
+            "r": 16,
+            "lora_alpha": 32,
+            "use_rslora": false,
+            "use_dora": false,
+            "fan_in_fan_out": false,
+            "bias": "none",
+            "lora_bias": false,
+            "modules_to_save": null,
+            "rank_pattern": {"q_proj": 8},
+            "alpha_pattern": {"q_proj": 24.0}
+        })");
+        EXTENSA_ASSERT(ok_json.ok);
+        EXTENSA_ASSERT_MSG(parse_lora_config(ok_json.value, cfg, err), err.c_str());
+        EXTENSA_ASSERT(cfg.r == 16u && cfg.lora_alpha == 32.0f && !cfg.use_rslora);
+        EXTENSA_ASSERT(cfg.rank_pattern.at("q_proj") == 8u);
+        EXTENSA_ASSERT(cfg.alpha_pattern.at("q_proj") == 24.0f);
+
+        auto ok_empty_mts = json::parse(R"({"peft_type":"LORA","r":8,"lora_alpha":16,"modules_to_save":[],"use_rslora":true})");
+        EXTENSA_ASSERT(ok_empty_mts.ok && parse_lora_config(ok_empty_mts.value, cfg, err) && cfg.use_rslora);
+
+        const char* bad_configs[] = {
+            R"({"peft_type":"IA3","r":16,"lora_alpha":32})",
+            R"({"peft_type":"LORA","r":0,"lora_alpha":32})",
+            R"({"peft_type":"LORA","r":-8,"lora_alpha":32})",
+            R"({"peft_type":"LORA","r":16,"lora_alpha":32,"use_dora":true})",
+            R"({"peft_type":"LORA","r":16,"lora_alpha":32,"fan_in_fan_out":true})",
+            R"({"peft_type":"LORA","r":16,"lora_alpha":32,"lora_bias":true})",
+            R"({"peft_type":"LORA","r":16,"lora_alpha":32,"bias":"lora_only"})",
+            R"({"peft_type":"LORA","r":16,"lora_alpha":32,"modules_to_save":["lm_head"]})",
+        };
+        for (const char* s : bad_configs) {
+            auto p = json::parse(s);
+            EXTENSA_ASSERT(p.ok);
+            err.clear();
+            EXTENSA_ASSERT_MSG(!parse_lora_config(p.value, cfg, err) && !err.empty(), s);
+        }
+    }
+
+    // 2. Synthetic GPU + CPU BF16 LoRA merge parity for F32, BF16, F16, and mixed dtypes
+    //    Includes non-tile-aligned dims (71x137, r=16), multi-K-tile (64x128, r=48), and Qwen4 shape (512x2048, r=16).
+    {
+        std::string err;
+        VramArena vram;
+        EXTENSA_ASSERT_MSG(vram.init(16ull << 20, err), err.c_str());
+
+        struct Case {
+            uint32_t rows;
+            uint32_t cols;
+            uint32_t rank;
+            DType dt_a;
+            DType dt_b;
+            float scale;
+        };
+        const Case cases[] = {
+            {71u, 137u, 16u, DType::F32,  DType::F32,  2.0f},
+            {71u, 137u, 16u, DType::BF16, DType::BF16, 1.5f},
+            {71u, 137u, 16u, DType::F16,  DType::F16,  0.75f},
+            {64u, 128u, 48u, DType::F32,  DType::F16,  -0.5f},
+            {512u, 2048u, 16u, DType::F32, DType::F32, 2.0f},
+        };
+
+        int32_t worst_ulp = 0;
+        for (const auto& tc : cases) {
+            const size_t nw = static_cast<size_t>(tc.rows) * tc.cols;
+            const size_t na = static_cast<size_t>(tc.rank) * tc.cols;
+            const size_t nb = static_cast<size_t>(tc.rows) * tc.rank;
+
+            std::vector<uint16_t> h_w(nw);
+            for (size_t i = 0; i < nw; ++i) {
+                const float v = std::sin(static_cast<float>(i) * 0.013f + 0.2f) * 0.6f;
+                h_w[i] = f32_to_bf16_rn_local(v);
+            }
+
+            std::vector<float> a_f32(na), b_f32(nb);
+            std::vector<uint8_t> a_raw(na * dtype_bytes(tc.dt_a));
+            std::vector<uint8_t> b_raw(nb * dtype_bytes(tc.dt_b));
+
+            auto pack_arr = [&](const std::vector<float>& src, DType dt, std::vector<uint8_t>& raw) {
+                if (dt == DType::F32) {
+                    std::memcpy(raw.data(), src.data(), src.size() * 4);
+                } else if (dt == DType::BF16) {
+                    auto* p = reinterpret_cast<uint16_t*>(raw.data());
+                    for (size_t i = 0; i < src.size(); ++i) p[i] = f32_to_bf16_rn_local(src[i]);
+                } else {
+                    auto* p = reinterpret_cast<uint16_t*>(raw.data());
+                    for (size_t i = 0; i < src.size(); ++i) p[i] = f32_to_f16_rn_local(src[i]);
+                }
+            };
+            for (size_t i = 0; i < na; ++i) a_f32[i] = std::cos(static_cast<float>(i) * 0.031f) * 0.05f;
+            for (size_t i = 0; i < nb; ++i) b_f32[i] = std::sin(static_cast<float>(i) * 0.027f) * 0.05f;
+            pack_arr(a_f32, tc.dt_a, a_raw);
+            pack_arr(b_f32, tc.dt_b, b_raw);
+
+            // CPU FP32 reference via lora_merge_bf16_cpu_inplace (exact FP32 accum + RN BF16)
+            std::vector<uint16_t> ref_w = h_w;
+            EXTENSA_ASSERT_MSG(lora_merge_bf16_cpu_inplace(
+                ref_w.data(), a_raw.data(), tc.dt_a, b_raw.data(), tc.dt_b,
+                tc.rows, tc.cols, tc.rank, tc.scale, err), err.c_str());
+
+            // GPU merge
+            vram.reset();
+            auto* d_w = static_cast<uint16_t*>(vram.alloc(nw * 2, 256));
+            void* d_a = vram.alloc(a_raw.size(), 256);
+            void* d_b = vram.alloc(b_raw.size(), 256);
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w, h_w.data(), nw * 2, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_a, a_raw.data(), a_raw.size(), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_b, b_raw.data(), b_raw.size(), err), err.c_str());
+            EXTENSA_ASSERT_MSG(lora_merge_bf16_inplace(
+                d_w, d_a, tc.dt_a, d_b, tc.dt_b, tc.rows, tc.cols, tc.rank, tc.scale, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+            std::vector<uint16_t> gpu_w(nw);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(gpu_w.data(), d_w, nw * 2, err), err.c_str());
+
+            for (size_t i = 0; i < nw; ++i) {
+                const float gv = bf16_to_f32_local(gpu_w[i]);
+                const float rv = bf16_to_f32_local(ref_w[i]);
+                EXTENSA_ASSERT(std::isfinite(gv) && std::isfinite(rv));
+                const int32_t ulp = bf16_ulp_diff(gpu_w[i], ref_w[i]);
+                if (ulp > worst_ulp) worst_ulp = ulp;
+                EXTENSA_ASSERT_MSG(ulp <= 1, "GPU LoRA merge exceeded 1 ULP BF16 error");
+            }
+        }
+        EXTENSA_ASSERT(worst_ulp <= 1);
+    }
+
+    // 3. End-to-end synthetic adapter directory (rslora + rank_pattern + alpha_pattern + verify_all_applied)
+    {
+        std::string err;
+        const fs::path tmp_dir =
+            fs::temp_directory_path() / ("extensa-lora-unit-test-" + std::to_string(compat::current_pid()));
+        fs::remove_all(tmp_dir);
+        fs::create_directories(tmp_dir);
+
+        // Write adapter_config.json with use_rslora=true and per-target pattern overrides.
+        {
+            std::ofstream ofs(tmp_dir / "adapter_config.json", std::ios::binary);
+            ofs << R"({
+                "peft_type": "LORA",
+                "r": 4,
+                "lora_alpha": 8,
+                "use_rslora": true,
+                "use_dora": false,
+                "fan_in_fan_out": false,
+                "bias": "none",
+                "lora_bias": false,
+                "modules_to_save": null,
+                "rank_pattern": {"k_proj": 8},
+                "alpha_pattern": {"k_proj": 16}
+            })";
+        }
+
+        // Write a tiny valid adapter_model.safetensors with 2 pairs: q_proj (r=4, F32) and k_proj (r=8, BF16).
+        const std::vector<float> q_a(4u * 64u, 0.02f);
+        const std::vector<float> q_b(32u * 4u, 0.03f);
+        const std::vector<uint16_t> k_a(8u * 64u, f32_to_bf16_rn_local(0.01f));
+        const std::vector<uint16_t> k_b(16u * 8u, f32_to_bf16_rn_local(0.04f));
+        {
+            const uint64_t o0 = 0;
+            const uint64_t o1 = o0 + q_a.size() * 4;
+            const uint64_t o2 = o1 + q_b.size() * 4;
+            const uint64_t o3 = o2 + k_a.size() * 2;
+            const uint64_t o4 = o3 + k_b.size() * 2;
+            std::string hdr = "{";
+            hdr += "\"base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight\":"
+                   "{\"dtype\":\"F32\",\"shape\":[4,64],\"data_offsets\":[" + std::to_string(o0) + "," + std::to_string(o1) + "]},";
+            hdr += "\"base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight\":"
+                   "{\"dtype\":\"F32\",\"shape\":[32,4],\"data_offsets\":[" + std::to_string(o1) + "," + std::to_string(o2) + "]},";
+            hdr += "\"model.language_model.layers.3.self_attn.k_proj.lora_A.weight\":"
+                   "{\"dtype\":\"BF16\",\"shape\":[8,64],\"data_offsets\":[" + std::to_string(o2) + "," + std::to_string(o3) + "]},";
+            hdr += "\"model.language_model.layers.3.self_attn.k_proj.lora_B.weight\":"
+                   "{\"dtype\":\"BF16\",\"shape\":[16,8],\"data_offsets\":[" + std::to_string(o3) + "," + std::to_string(o4) + "]}";
+            hdr += "}";
+            const uint64_t hlen = hdr.size();
+            std::ofstream ofs(tmp_dir / "adapter_model.safetensors", std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+            ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            ofs.write(reinterpret_cast<const char*>(q_a.data()), static_cast<std::streamsize>(q_a.size() * 4));
+            ofs.write(reinterpret_cast<const char*>(q_b.data()), static_cast<std::streamsize>(q_b.size() * 4));
+            ofs.write(reinterpret_cast<const char*>(k_a.data()), static_cast<std::streamsize>(k_a.size() * 2));
+            ofs.write(reinterpret_cast<const char*>(k_b.data()), static_cast<std::streamsize>(k_b.size() * 2));
+        }
+
+        LoraAdapter lora;
+        EXTENSA_ASSERT_MSG(lora.load(tmp_dir.string(), 0.5f, err), err.c_str());
+        EXTENSA_ASSERT(lora.pair_count() == 2u);
+        const LoraPair* qp = lora.find("model.language_model.layers.3.self_attn.q_proj.weight");
+        const LoraPair* kp = lora.find("model.language_model.layers.3.self_attn.k_proj.weight");
+        EXTENSA_ASSERT(qp != nullptr && kp != nullptr);
+        EXTENSA_ASSERT(qp->rank == 4u && std::fabs(qp->scale - static_cast<float>((8.0 / std::sqrt(4.0)) * 0.5)) < 1e-5f);
+        EXTENSA_ASSERT(kp->rank == 8u && std::fabs(kp->scale - static_cast<float>((16.0 / std::sqrt(8.0)) * 0.5)) < 1e-5f);
+
+        VramArena staging;
+        EXTENSA_ASSERT_MSG(staging.init(1ull << 20, err), err.c_str());
+        auto* d_q = static_cast<uint16_t*>(staging.alloc(32u * 64u * 2, 256));
+        auto* d_k = static_cast<uint16_t*>(staging.alloc(16u * 64u * 2, 256));
+        EXTENSA_ASSERT_MSG(cuda_memset_zero(d_q, 32u * 64u * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_memset_zero(d_k, 16u * 64u * 2, err), err.c_str());
+
+        // Shape mismatch must fail cleanly
+        EXTENSA_ASSERT(!lora.maybe_merge_gpu(d_q, qp->target_weight_name, 32u, 32u, staging, nullptr, err));
+        err.clear();
+
+        // Apply only q_proj -> verify_all_applied must fail naming k_proj!
+        EXTENSA_ASSERT_MSG(lora.maybe_merge_gpu(d_q, qp->target_weight_name, 32u, 64u, staging, nullptr, err), err.c_str());
+        EXTENSA_ASSERT(!lora.verify_all_applied(err));
+        EXTENSA_ASSERT(err.find("k_proj.weight") != std::string::npos);
+        err.clear();
+
+        // Apply k_proj -> verify_all_applied must pass!
+        EXTENSA_ASSERT_MSG(lora.maybe_merge_gpu(d_k, kp->target_weight_name, 16u, 64u, staging, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(lora.verify_all_applied(err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        lora.close();
+        fs::remove_all(tmp_dir);
+    }
+
+    std::printf("[PASS] qwen4_lora_config_and_synthetic_merge (F32/BF16/F16 <=1 ULP BF16, rslora/patterns, fail-fast checks)\n");
+}
+
+void test_real_qwen4_lora_adapter() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    namespace fs = std::filesystem;
+
+    std::string lora_dir;
+    if (const char* env_dir = std::getenv("EXTENSA_TEST_LORA_DIR"); env_dir && env_dir[0] != '\0') {
+        lora_dir = env_dir;
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        lora_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-omp-v3-lora";
+    }
+    if (lora_dir.empty() || !fs::exists(lora_dir + "/adapter_config.json") ||
+        !fs::exists(lora_dir + "/adapter_model.safetensors")) {
+        std::printf("[SKIP] real_qwen4_lora_adapter (set EXTENSA_TEST_LORA_DIR to enable)\n");
+        return;
+    }
+
+    std::string err;
+    LoraAdapter lora;
+    EXTENSA_ASSERT_MSG(lora.load(lora_dir, 1.0f, err), err.c_str());
+    EXTENSA_ASSERT(lora.pair_count() == 250u);
+    EXTENSA_ASSERT(lora.config().r == 16u);
+    EXTENSA_ASSERT(lora.config().lora_alpha == 32.0f);
+    EXTENSA_ASSERT(!lora.config().use_rslora);
+    EXTENSA_ASSERT(std::fabs(lora.default_effective_scale() - 2.0f) < 1e-6f);
+
+    // Verify all 250 pairs match exact Qwen4A3BShape dense dimensions.
+    size_t checked = 0;
+    auto check_pair = [&](const std::string& name, uint32_t exp_rows, uint32_t exp_cols) {
+        const LoraPair* p = lora.find(name);
+        EXTENSA_ASSERT_MSG(p != nullptr, ("missing expected LoRA pair: " + name).c_str());
+        EXTENSA_ASSERT(p->rank == 16u);
+        EXTENSA_ASSERT(p->rows == exp_rows && p->cols == exp_cols);
+        EXTENSA_ASSERT(std::fabs(p->scale - 2.0f) < 1e-6f);
+        ++checked;
+    };
+    for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+        const std::string lp = "model.language_model.layers." + std::to_string(l);
+        if (!S::is_qsa_layer(l)) {
+            check_pair(lp + ".linear_attn.in_proj_qkv.weight", S::kGdnQkvDim, S::kHiddenSize);
+            check_pair(lp + ".linear_attn.in_proj_z.weight", S::kGdnValDim, S::kHiddenSize);
+            check_pair(lp + ".linear_attn.out_proj.weight", S::kHiddenSize, S::kGdnValDim);
+        } else {
+            check_pair(lp + ".self_attn.q_proj.weight", S::kQsaQProjOut, S::kHiddenSize);
+            check_pair(lp + ".self_attn.k_proj.weight", S::kQsaKvDim, S::kHiddenSize);
+            check_pair(lp + ".self_attn.v_proj.weight", S::kQsaKvDim, S::kHiddenSize);
+            check_pair(lp + ".self_attn.o_proj.weight", S::kHiddenSize, S::kQsaQDim);
+        }
+        check_pair(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize);
+        check_pair(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize);
+        check_pair(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter);
+    }
+    EXTENSA_ASSERT(checked == 250u && checked == lora.pair_count());
+
+    // Run 1 real tensor GPU merge parity test against CPU FP32 reference on layer 0 shared_expert.gate_proj [512, 2048].
+    const std::string test_target = "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight";
+    constexpr uint32_t kR = S::kSharedInter;
+    constexpr uint32_t kC = S::kHiddenSize;
+    std::vector<uint16_t> h_w(static_cast<size_t>(kR) * kC);
+    for (size_t i = 0; i < h_w.size(); ++i) {
+        const float v = std::sin(static_cast<float>(i) * 0.007f) * 0.25f;
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        h_w[i] = static_cast<uint16_t>(u >> 16);
+    }
+    std::vector<uint16_t> ref_w = h_w;
+    EXTENSA_ASSERT_MSG(lora.maybe_merge_cpu(ref_w.data(), test_target, kR, kC, err), err.c_str());
+
+    lora.reset_applied();
+    VramArena staging;
+    EXTENSA_ASSERT_MSG(staging.init(8ull << 20, err), err.c_str());
+    auto* d_w = static_cast<uint16_t*>(staging.alloc(h_w.size() * 2, 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w, h_w.data(), h_w.size() * 2, err), err.c_str());
+    const auto t0 = std::chrono::steady_clock::now();
+    EXTENSA_ASSERT_MSG(lora.maybe_merge_gpu(d_w, test_target, kR, kC, staging, nullptr, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+    const double merge_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::vector<uint16_t> gpu_w(h_w.size());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(gpu_w.data(), d_w, gpu_w.size() * 2, err), err.c_str());
+
+    auto bf16_ord = [](uint16_t bits) -> int32_t {
+        if ((bits & 0x7FFFu) == 0u) return 0;
+        return (bits & 0x8000u) ? -static_cast<int32_t>(bits & 0x7FFFu) : static_cast<int32_t>(bits);
+    };
+    int32_t max_ulp = 0;
+    size_t changed = 0;
+    for (size_t i = 0; i < gpu_w.size(); ++i) {
+        if (gpu_w[i] != h_w[i]) ++changed;
+        const int32_t ulp = std::abs(bf16_ord(gpu_w[i]) - bf16_ord(ref_w[i]));
+        if (ulp > max_ulp) max_ulp = ulp;
+        EXTENSA_ASSERT(ulp <= 1);
+    }
+    EXTENSA_ASSERT(changed > 0u);
+    EXTENSA_ASSERT(!lora.verify_all_applied(err));
+    EXTENSA_ASSERT(err.find("249/250") != std::string::npos);
+
+    std::printf("[PASS] real_qwen4_lora_adapter (250/250 pairs r=16 alpha=32 verified, 512x2048 GPU merge in %.2f ms, max_ulp=%d, changed=%zu)\n",
+                merge_ms, max_ulp, changed);
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_INKLING2_MINI
@@ -6058,6 +6442,8 @@ int main() {
     test_phase10_indexer_128k();
     test_phase11_gpu_rep_penalty_philox_and_verify_ple();
     test_qwen4_vision_and_multimodal();
+    test_qwen4_lora_config_and_synthetic_merge();
+    test_real_qwen4_lora_adapter();
     test_real_qwen4_metadata_and_tokenizer();
     test_real_expert_store_parity();
 #endif

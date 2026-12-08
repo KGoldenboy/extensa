@@ -161,14 +161,19 @@ struct StagingUploader {
         out.cols = expected_cols;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-            return cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err);
+            if (!cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
+            if (lora != nullptr && lora->is_loaded()) {
+                staging.reset();
+                if (!maybe_merge_lora(out.bf16_ref, name, expected_rows, expected_cols, err)) return false;
+            }
+            return true;
         }
 
         staging.reset();
-        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
         if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
-        // Modular BF16 staging hook point (e.g. on-load LoRA merge) right before Block-32 MXFP8 quantization.
         out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
         out.scales = static_cast<uint8_t*>(vram.alloc(out.scale_bytes(), 256));
         return ops::quantize_bf16_to_mxfp8_block32(tmp_dev, out.data, out.scales, expected_rows, expected_cols, err);

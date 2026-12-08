@@ -1,6 +1,7 @@
 #define EXTENSA_WIN_COMPAT_NET
 #include "extensa/core/win_compat.hpp"
 #include "extensa/core/assert.hpp"
+#include "extensa/core/expert_store.hpp"
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
@@ -35,6 +36,7 @@
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +47,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -97,6 +103,183 @@ void test_fp8_quant_gpu() {
     }
     std::printf("[PASS] fp8_quant_gpu\n");
 }
+
+// Opt-in file-backed expert store (--expert-store mmap): build / validate / map round-trip on synthetic shards.
+void test_expert_store_file_backed_arena() {
+#ifdef _WIN32
+    std::printf("[SKIP] expert_store_file_backed_arena (--expert-store mmap is Linux-only)\n");
+#else
+    using namespace extensa;
+    namespace fs = std::filesystem;
+    std::string err;
+
+    const fs::path dir = fs::temp_directory_path() / ("extensa-expert-store-test-" + std::to_string(compat::current_pid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // Two "shards" of pseudo-random bytes; each slot gathers unaligned ranges from both and keeps a zero tail.
+    const uint64_t shard_bytes[2] = {3ull << 20, 2ull << 20};
+    std::vector<std::vector<uint8_t>> shard_data(2);
+    ExpertStoreSpec spec;
+    uint64_t rng = 0x243F6A8885A308D3ull;
+    auto next = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    for (int s = 0; s < 2; ++s) {
+        shard_data[s].resize(shard_bytes[s]);
+        for (auto& b : shard_data[s]) b = static_cast<uint8_t>(next());
+        const fs::path p = dir / ("model-0000" + std::to_string(s + 1) + "-of-00002.safetensors");
+        FILE* f = std::fopen(p.c_str(), "wb");
+        EXTENSA_ASSERT(f != nullptr);
+        EXTENSA_ASSERT(std::fwrite(shard_data[s].data(), 1, shard_data[s].size(), f) == shard_data[s].size());
+        std::fclose(f);
+        spec.shard_paths.push_back(p.string());
+    }
+    spec.slot_bytes = 3u * 4096u;
+    spec.num_slots = 40;  // > one 32-slot build group, last group partial
+    spec.layout_version = 1;
+    std::vector<uint8_t> ref(spec.payload_bytes(), 0);
+    for (uint64_t slot = 0; slot < spec.num_slots; ++slot) {
+        const uint64_t base = slot * spec.slot_bytes;
+        const ExpertStoreCopyOp slot_ops[3] = {
+            {0u, 4096u, ((next() % (shard_bytes[0] - 8192u)) & ~63ull) | 8u, base},
+            {1u, 5000u, (next() % (shard_bytes[1] - 8192u)) | 16u, base + 4096u},
+            {static_cast<uint32_t>(slot & 1u), 4u, next() % 4096u, base + 9096u},
+        };
+        for (const auto& op : slot_ops) {
+            spec.ops.push_back(op);
+            std::memcpy(ref.data() + op.dst_off, shard_data[op.shard].data() + op.src_off, op.nbytes);
+        }
+    }
+
+    uint64_t fp = 0;
+    EXTENSA_ASSERT_MSG(expert_store_fingerprint(spec, fp, err), err.c_str());
+    const std::string store = (dir / ".extensa-expert-store.bin").string();
+    EXTENSA_ASSERT(expert_store_default_path(dir.string(), fp) == store);
+    std::string why;
+    EXTENSA_ASSERT(!expert_store_is_valid(store, spec, fp, why));
+
+    // A partial file left by a dead build process is cleaned up; a valid store appears only after rename().
+    const std::string stale = store + ".tmp.999999999";
+    { FILE* f = std::fopen(stale.c_str(), "wb"); EXTENSA_ASSERT(f != nullptr); std::fclose(f); }
+    EXTENSA_ASSERT_MSG(expert_store_build(store, spec, fp, 3, err), err.c_str());
+    EXTENSA_ASSERT(!fs::exists(stale));
+    for (const auto& ent : fs::directory_iterator(dir)) {
+        EXTENSA_ASSERT(ent.path().filename().string().find(".tmp.") == std::string::npos);
+    }
+    EXTENSA_ASSERT(fs::file_size(store) == kExpertStoreHeaderBytes + spec.payload_bytes());
+    EXTENSA_ASSERT_MSG(expert_store_is_valid(store, spec, fp, why), why.c_str());
+
+    // Mapped view is byte-identical to the in-RAM packing (copy ops + zero tail) and usable as an H2D source.
+    {
+        PinnedArena pa;
+        EXTENSA_ASSERT_MSG(pa.init_file_backed(store, kExpertStoreHeaderBytes, spec.payload_bytes(), MapAdvice::Normal, err),
+                           err.c_str());
+        EXTENSA_ASSERT(pa.is_file_backed() && !pa.is_pinned() && pa.dev_base() == nullptr);
+        EXTENSA_ASSERT(std::memcmp(pa.host_base(), ref.data(), ref.size()) == 0);
+        VramArena va;
+        EXTENSA_ASSERT_MSG(va.init(spec.slot_bytes, err), err.c_str());
+        const uint8_t* last = pa.host_base() + (spec.num_slots - 1) * spec.slot_bytes;
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(va.base(), last, spec.slot_bytes, err), err.c_str());
+        std::vector<uint8_t> back(spec.slot_bytes);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(back.data(), va.base(), spec.slot_bytes, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(back.data(), ref.data() + (spec.num_slots - 1) * spec.slot_bytes, back.size()) == 0);
+        pa.release();
+        EXTENSA_ASSERT(!pa.is_file_backed() && pa.host_base() == nullptr);
+    }
+
+    // Changed model files (mtime) invalidate the store; corrupted content fails the spot-check.
+    {
+        uint64_t fp2 = 0;
+        fs::last_write_time(spec.shard_paths[0], fs::last_write_time(spec.shard_paths[0]) + std::chrono::hours(1));
+        EXTENSA_ASSERT_MSG(expert_store_fingerprint(spec, fp2, err), err.c_str());
+        EXTENSA_ASSERT(fp2 != fp && !expert_store_is_valid(store, spec, fp2, why));
+        FILE* f = std::fopen(store.c_str(), "r+b");
+        EXTENSA_ASSERT(f != nullptr);
+        std::fseek(f, static_cast<long>(kExpertStoreHeaderBytes + spec.ops[0].dst_off), SEEK_SET);
+        const uint8_t flipped = static_cast<uint8_t>(~ref[spec.ops[0].dst_off]);
+        std::fwrite(&flipped, 1, 1, f);
+        std::fclose(f);
+        EXTENSA_ASSERT(!expert_store_is_valid(store, spec, fp, why));
+    }
+
+    ExpertStoreMode mode = ExpertStoreMode::Ram;
+    EXTENSA_ASSERT(parse_expert_store_mode("mmap", mode) && mode == ExpertStoreMode::Mmap);
+    EXTENSA_ASSERT(parse_expert_store_mode("ram", mode) && mode == ExpertStoreMode::Ram);
+    EXTENSA_ASSERT(!parse_expert_store_mode("auto", mode));
+    ExpertStoreOptions opts;
+    EXTENSA_ASSERT(resolve_expert_store_options("mmap", "/tmp/x.bin", opts, err));
+    EXTENSA_ASSERT(opts.mode == ExpertStoreMode::Mmap && opts.path == "/tmp/x.bin");
+    EXTENSA_ASSERT(!resolve_expert_store_options("bogus", "", opts, err));
+
+    fs::remove_all(dir);
+    std::printf("[PASS] expert_store_file_backed_arena (%llu slots, build/validate/map/H2D parity)\n",
+                static_cast<unsigned long long>(spec.num_slots));
+#endif
+}
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+// Real-model byte parity of a built expert store (gated: EXTENSA_TEST_EXPERT_STORE=<store file>).
+// Every one of the 122,880 copy ops is compared against the shards, and every slot's metadata pad must be zero,
+// i.e. the mapped store holds exactly what pack_experts_in_ram() writes into host RAM.
+void test_real_expert_store_parity() {
+#ifdef _WIN32
+    std::printf("[SKIP] real expert store parity (--expert-store mmap is Linux-only)\n");
+#else
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    const char* store = std::getenv("EXTENSA_TEST_EXPERT_STORE");
+    const char* model_dir = std::getenv("EXTENSA_TEST_MODEL_DIR");
+    if (store == nullptr || model_dir == nullptr || store[0] == '\0' || model_dir[0] == '\0') {
+        std::printf("[SKIP] real expert store parity (set EXTENSA_TEST_MODEL_DIR and EXTENSA_TEST_EXPERT_STORE)\n");
+        return;
+    }
+    std::string err;
+    SafeTensorsArchive ar;
+    EXTENSA_ASSERT_MSG(ar.open(model_dir, err), err.c_str());
+    ExpertStoreSpec spec;
+    EXTENSA_ASSERT_MSG(build_expert_store_spec(ar, spec, err), err.c_str());
+    EXTENSA_ASSERT(spec.ops.size() == static_cast<size_t>(S::kTotalExperts) * 12u);
+    uint64_t fp = 0;
+    EXTENSA_ASSERT_MSG(expert_store_fingerprint(spec, fp, err), err.c_str());
+    std::string why;
+    EXTENSA_ASSERT_MSG(expert_store_is_valid(store, spec, fp, why), why.c_str());
+    PinnedArena pa;
+    EXTENSA_ASSERT_MSG(pa.init_file_backed(store, kExpertStoreHeaderBytes, spec.payload_bytes(), MapAdvice::Sequential, err),
+                       err.c_str());
+    std::sort(spec.ops.begin(), spec.ops.end(), [](const ExpertStoreCopyOp& a, const ExpertStoreCopyOp& b) {
+        return a.dst_off < b.dst_off;
+    });
+    std::vector<uint8_t> src(S::kGateDataBytes);
+    uint64_t compared = 0;
+    for (const auto& op : spec.ops) {
+        TensorInfo t;
+        t.name = "expert op";
+        t.shard_index = op.shard;
+        t.file_offset = op.src_off;
+        t.nbytes = op.nbytes;
+        EXTENSA_ASSERT(op.nbytes <= src.size());
+        EXTENSA_ASSERT_MSG(ar.read_tensor(t, src.data(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(std::memcmp(pa.host_base() + op.dst_off, src.data(), op.nbytes) == 0, "expert store byte mismatch");
+        compared += op.nbytes;
+        if (op.nbytes >= (64u << 10)) {
+            (void) ::madvise(pa.host_base() + (op.dst_off & ~4095ull), op.nbytes, MADV_DONTNEED);
+        }
+    }
+    for (uint64_t slot = 0; slot < S::kTotalExperts; ++slot) {
+        const uint8_t* pad = pa.host_base() + slot * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad);
+        for (size_t i = 0; i < sizeof(ExpertMeta::pad); ++i) EXTENSA_ASSERT(pad[i] == 0);
+    }
+    std::printf("[PASS] real_expert_store_parity (%zu ops, %.2f GiB compared, pads zero)\n", spec.ops.size(),
+                static_cast<double>(compared) / (1024.0 * 1024.0 * 1024.0));
+#endif
+}
+
+#endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_real_qwen4_metadata_and_tokenizer() {
@@ -5840,6 +6023,7 @@ int main() {
 #endif
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
+    test_expert_store_file_backed_arena();
     test_stage1_fixes();
     test_top3_radix_prefix_cache();
     test_top3_json_schema_grammar();
@@ -5861,6 +6045,7 @@ int main() {
     test_phase11_gpu_rep_penalty_philox_and_verify_ple();
     test_qwen4_vision_and_multimodal();
     test_real_qwen4_metadata_and_tokenizer();
+    test_real_expert_store_parity();
 #endif
 #ifdef EXTENSA_MODEL_INKLING2_MINI
     test_inkling2_shape_and_schedule();

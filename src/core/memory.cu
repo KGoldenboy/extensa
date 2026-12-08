@@ -3,11 +3,21 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace extensa {
 
@@ -188,9 +198,69 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
     return true;
 }
 
+#ifndef _WIN32
+bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset, uint64_t capacity_bytes,
+                                   MapAdvice advice, std::string& err) {
+    release();
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || file_offset % static_cast<uint64_t>(page) != 0 || capacity_bytes == 0) {
+        err = "expert store offset is not page aligned";
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "cannot open expert store " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < file_offset + capacity_bytes) {
+        ::close(fd);
+        err = "expert store " + path + " is truncated";
+        return false;
+    }
+    void* p = ::mmap(nullptr, capacity_bytes, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(file_offset));
+    const int map_errno = errno;
+    ::close(fd);  // the mapping keeps the file referenced
+    if (p == MAP_FAILED) {
+        err = "mmap(expert store " + path + ") failed: " + std::strerror(map_errno);
+        return false;
+    }
+    const int madv = advice == MapAdvice::Random       ? MADV_RANDOM
+                     : advice == MapAdvice::Sequential ? MADV_SEQUENTIAL
+                                                       : MADV_NORMAL;
+    (void) ::madvise(p, capacity_bytes, madv);
+    host_base_ = static_cast<uint8_t*>(p);
+    dev_base_ = nullptr;
+    capacity_ = capacity_bytes;
+    pinned_ = false;
+    registered_ = false;
+    file_backed_ = true;
+    return true;
+}
+
+void PinnedArena::advise_willneed(uint64_t offset, uint64_t bytes) const {
+    if (!file_backed_ || offset >= capacity_) return;
+    const uint64_t begin = offset & ~4095ull;
+    const uint64_t end = std::min(offset + bytes, capacity_);
+    (void) ::madvise(host_base_ + begin, end - begin, MADV_WILLNEED);
+}
+#else
+bool PinnedArena::init_file_backed(const std::string& path, uint64_t, uint64_t, MapAdvice, std::string& err) {
+    release();
+    err = "--expert-store mmap is not supported on Windows yet (cannot map " + path + ")";
+    return false;
+}
+
+void PinnedArena::advise_willneed(uint64_t, uint64_t) const {}
+#endif
+
 void PinnedArena::release() {
     if (host_base_ != nullptr) {
-        if (registered_) {
+        if (file_backed_) {
+#ifndef _WIN32
+            (void) ::munmap(host_base_, capacity_);
+#endif
+        } else if (registered_) {
             (void) cudaHostUnregister(host_base_);
             compat::aligned_free_bytes(host_base_);
         } else if (pinned_) {
@@ -204,6 +274,7 @@ void PinnedArena::release() {
     capacity_ = 0;
     pinned_ = false;
     registered_ = false;
+    file_backed_ = false;
 }
 
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {

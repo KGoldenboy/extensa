@@ -176,7 +176,58 @@ struct StagingUploader {
     }
 };
 
+// Bump when the expert slot layout (shape.hpp offsets / ExpertMeta) changes so old expert store files are rebuilt.
+constexpr uint32_t kExpertStoreLayoutVersion = 1;
+
+// The 12 source ranges of every routed expert and where each lands in its kExpertSlotBytes slot.
+// Shared by the in-RAM packer and the opt-in expert store builder, so both produce the same bytes.
+bool collect_expert_copy_ops(const SafeTensorsArchive& ar, std::vector<ExpertStoreCopyOp>& ops, std::string& err) {
+    using S = Qwen4A3BShape;
+    ops.clear();
+    ops.reserve(static_cast<size_t>(S::kTotalExperts) * 12u);
+    for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+        const std::string lprefix = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
+        for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+            const uint64_t slot_off = (static_cast<uint64_t>(l) * S::kNumExperts + e) * S::kExpertSlotBytes;
+            const std::string ep = lprefix + std::to_string(e);
+            auto enqueue = [&](const std::string& suf, uint64_t rel_dst, uint64_t expected_b) -> bool {
+                const TensorInfo* info = ar.find(ep + suf);
+                if (!info || info->nbytes != expected_b) {
+                    err = "missing/bad expert tensor " + ep + suf;
+                    return false;
+                }
+                ops.push_back(ExpertStoreCopyOp{info->shard_index, static_cast<uint32_t>(expected_b),
+                                                info->file_offset, slot_off + rel_dst});
+                return true;
+            };
+            if (!enqueue(".gate_proj.weight", S::kGateDataOff, S::kGateDataBytes)) return false;
+            if (!enqueue(".gate_proj.weight_scale", S::kGateScaleOff, S::kGateScaleBytes)) return false;
+            if (!enqueue(".up_proj.weight", S::kUpDataOff, S::kUpDataBytes)) return false;
+            if (!enqueue(".up_proj.weight_scale", S::kUpScaleOff, S::kUpScaleBytes)) return false;
+            if (!enqueue(".down_proj.weight", S::kDownDataOff, S::kDownDataBytes)) return false;
+            if (!enqueue(".down_proj.weight_scale", S::kDownScaleOff, S::kDownScaleBytes)) return false;
+            if (!enqueue(".gate_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, gate_input_scale), sizeof(float))) return false;
+            if (!enqueue(".gate_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, gate_weight_scale2), sizeof(float))) return false;
+            if (!enqueue(".up_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, up_input_scale), sizeof(float))) return false;
+            if (!enqueue(".up_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, up_weight_scale2), sizeof(float))) return false;
+            if (!enqueue(".down_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, down_input_scale), sizeof(float))) return false;
+            if (!enqueue(".down_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, down_weight_scale2), sizeof(float))) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
+
+bool build_expert_store_spec(const SafeTensorsArchive& ar, ExpertStoreSpec& spec, std::string& err) {
+    using S = Qwen4A3BShape;
+    spec = ExpertStoreSpec{};
+    for (const auto& sh : ar.shards()) spec.shard_paths.push_back(sh.path);
+    spec.slot_bytes = S::kExpertSlotBytes;
+    spec.num_slots = S::kTotalExperts;
+    spec.layout_version = kExpertStoreLayoutVersion;
+    return collect_expert_copy_ops(ar, spec.ops, err);
+}
 
 bool Qwen4Weights::load(const std::string& model_dir,
                         const DeviceInfo& dev,
@@ -223,19 +274,33 @@ bool Qwen4Weights::load(const std::string& model_dir,
         }
 
         const HostMemInfo hmem = query_host_mem_info();
-        const uint64_t needed_host = plan.host_embed_ram_bytes + plan.pinned_experts_ram_bytes;
+        // The opt-in file-backed store keeps experts in the page cache, so only embeddings need RAM + swap.
+        const bool file_store = (expert_store.mode == ExpertStoreMode::Mmap);
+        const uint64_t needed_host = plan.host_embed_ram_bytes + (file_store ? 0ull : plan.pinned_experts_ram_bytes);
         if (hmem.total_bytes > 0 && hmem.total_bytes + hmem.swap_free_bytes < needed_host + (1ull << 30)) {
             err = "insufficient host memory for offloaded NVFP4 experts: need ~" + gib_str(needed_host) +
                   " (32 GB RAM recommended for 8 GB GPUs; detected " + gib_str(hmem.total_bytes) +
                   " RAM + " + gib_str(hmem.swap_free_bytes) + " free swap)";
+            if (!file_store) {
+                err += "; or pass --expert-store mmap to page experts from a one-time " +
+                       gib_str(plan.pinned_experts_ram_bytes) + " cache file on disk";
+            }
             return false;
         }
-        if (hmem.available_bytes > 0 && hmem.available_bytes < plan.pinned_experts_ram_bytes + (2ull << 30)) {
+        if (!file_store && hmem.available_bytes > 0 &&
+            hmem.available_bytes < plan.pinned_experts_ram_bytes + (2ull << 30)) {
             std::fprintf(stderr,
                          "[extensa] note: %s host RAM available (< %.1f GiB for pinned experts) — "
                          "using laptop-safe pageable expert arena.\n",
                          gib_str(hmem.available_bytes).c_str(),
                          static_cast<double>(plan.pinned_experts_ram_bytes + (2ull << 30)) / (1024.0 * 1024.0 * 1024.0));
+            if (hmem.available_bytes < plan.pinned_experts_ram_bytes) {
+                std::fprintf(stderr,
+                             "[extensa] hint: the expert arena does not fit in RAM and will swap. "
+                             "--expert-store mmap (EXTENSA_EXPERT_STORE=mmap) pages experts from a one-time %s "
+                             "cache file instead.\n",
+                             gib_str(plan.pinned_experts_ram_bytes).c_str());
+            }
         }
     }
 
@@ -400,12 +465,37 @@ bool Qwen4Weights::load(const std::string& model_dir,
     }
     dense_load_sec = std::chrono::duration<double>(Clock::now() - t_dense0).count();
 
-    // 4. Pack all 10,240 NVFP4 routed experts into host RAM ONE shard at a time:
-    //    - Keeps peak OS page-cache usage at ~1 shard (~3-4 GiB) instead of ~18 GiB at once,
-    //      eliminating swap thrash when waking on a busy 32 GB laptop.
-    //    - Sorts copies by file_offset so NVMe reads are strictly sequential within each shard.
+    // 4. Routed experts: packed into the host RAM arena (default), or mapped from the opt-in expert store file.
     const auto t_exp0 = Clock::now();
-    if (!pinned_experts.init(plan.pinned_experts_ram_bytes, /*gpu_mapped=*/true, err)) return false;
+    if (expert_store.mode == ExpertStoreMode::Mmap) {
+        if (!map_expert_store(model_dir, ar, err)) return false;
+    } else if (!pack_experts_in_ram(ar, plan.pinned_experts_ram_bytes, err)) {
+        return false;
+    }
+
+    // Release file descriptors.
+    ar.close();
+    experts_load_sec = std::chrono::duration<double>(Clock::now() - t_exp0).count();
+
+    // 5. Dynamically size and allocate the Unified VRAM Expert Cache from live free VRAM.
+    // Stage 4 R1: When `defer_expert_cache == true`, Qwen4Engine::init() calls allocate_expert_cache()
+    // AFTER runtime_vram_ and blas_ are allocated, reclaiming ~162+ MiB of blind reserve slack!
+    if (!defer_expert_cache) {
+        const uint64_t runtime_reserve = plan.gdn_state_vram_bytes + plan.qsa_kv_vram_bytes +
+                                         plan.workspace_vram_bytes + plan.headroom_vram_bytes +
+                                         extra_vram_reserve_bytes;
+        if (!allocate_expert_cache(ctx_tokens, runtime_reserve, err)) return false;
+    }
+    return true;
+}
+
+// Default path: pack all 10,240 NVFP4 routed experts into host RAM ONE shard at a time:
+//    - Keeps peak OS page-cache usage at ~1 shard (~3-4 GiB) instead of ~18 GiB at once,
+//      eliminating swap thrash when waking on a busy 32 GB laptop.
+//    - Sorts copies by file_offset so NVMe reads are strictly sequential within each shard.
+bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err) {
+    using S = Qwen4A3BShape;
+    if (!pinned_experts.init(arena_bytes, /*gpu_mapped=*/true, err)) return false;
 
     struct ExpertCopyOp {
         uint64_t file_off;
@@ -414,34 +504,11 @@ bool Qwen4Weights::load(const std::string& model_dir,
     };
     std::vector<std::vector<ExpertCopyOp>> ops_by_shard(ar.shards().size());
     for (auto& v : ops_by_shard) v.reserve(24576);
-
-    for (uint32_t l = 0; l < S::kNumLayers; ++l) {
-        const std::string lprefix = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
-        for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-            const uint64_t slot_off = (static_cast<uint64_t>(l) * S::kNumExperts + e) * S::kExpertSlotBytes;
-            const std::string ep = lprefix + std::to_string(e);
-            auto enqueue = [&](const std::string& suf, uint64_t rel_dst, uint64_t expected_b) -> bool {
-                const TensorInfo* info = ar.find(ep + suf);
-                if (!info || info->nbytes != expected_b) {
-                    err = "missing/bad expert tensor " + ep + suf;
-                    return false;
-                }
-                ops_by_shard[info->shard_index].push_back(
-                    ExpertCopyOp{info->file_offset, slot_off + rel_dst, static_cast<uint32_t>(expected_b)});
-                return true;
-            };
-            if (!enqueue(".gate_proj.weight", S::kGateDataOff, S::kGateDataBytes)) return false;
-            if (!enqueue(".gate_proj.weight_scale", S::kGateScaleOff, S::kGateScaleBytes)) return false;
-            if (!enqueue(".up_proj.weight", S::kUpDataOff, S::kUpDataBytes)) return false;
-            if (!enqueue(".up_proj.weight_scale", S::kUpScaleOff, S::kUpScaleBytes)) return false;
-            if (!enqueue(".down_proj.weight", S::kDownDataOff, S::kDownDataBytes)) return false;
-            if (!enqueue(".down_proj.weight_scale", S::kDownScaleOff, S::kDownScaleBytes)) return false;
-            if (!enqueue(".gate_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, gate_input_scale), sizeof(float))) return false;
-            if (!enqueue(".gate_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, gate_weight_scale2), sizeof(float))) return false;
-            if (!enqueue(".up_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, up_input_scale), sizeof(float))) return false;
-            if (!enqueue(".up_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, up_weight_scale2), sizeof(float))) return false;
-            if (!enqueue(".down_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, down_input_scale), sizeof(float))) return false;
-            if (!enqueue(".down_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, down_weight_scale2), sizeof(float))) return false;
+    {
+        std::vector<ExpertStoreCopyOp> all_ops;
+        if (!collect_expert_copy_ops(ar, all_ops, err)) return false;
+        for (const auto& op : all_ops) {
+            ops_by_shard[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
         }
     }
 
@@ -490,20 +557,54 @@ bool Qwen4Weights::load(const std::string& model_dir,
         std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
                     0, sizeof(ExpertMeta::pad));
     }
+    return true;
+}
 
-    // Release file descriptors.
-    ar.close();
-    experts_load_sec = std::chrono::duration<double>(Clock::now() - t_exp0).count();
+// Opt-in `--expert-store mmap`: reuse <model_dir>/.extensa-expert-store.bin when its header, fingerprint and
+// spot-check match the shards, otherwise build it once (bounded RSS, tmp + rename), then map it read-only.
+bool Qwen4Weights::map_expert_store(const std::string& model_dir, const SafeTensorsArchive& ar, std::string& err) {
+    ExpertStoreSpec spec;
+    if (!build_expert_store_spec(ar, spec, err)) return false;
+    uint64_t fingerprint = 0;
+    if (!expert_store_fingerprint(spec, fingerprint, err)) return false;
+    expert_store_path = expert_store.path.empty() ? expert_store_default_path(model_dir, fingerprint) : expert_store.path;
 
-    // 5. Dynamically size and allocate the Unified VRAM Expert Cache from live free VRAM.
-    // Stage 4 R1: When `defer_expert_cache == true`, Qwen4Engine::init() calls allocate_expert_cache()
-    // AFTER runtime_vram_ and blas_ are allocated, reclaiming ~162+ MiB of blind reserve slack!
-    if (!defer_expert_cache) {
-        const uint64_t runtime_reserve = plan.gdn_state_vram_bytes + plan.qsa_kv_vram_bytes +
-                                         plan.workspace_vram_bytes + plan.headroom_vram_bytes +
-                                         extra_vram_reserve_bytes;
-        if (!allocate_expert_cache(ctx_tokens, runtime_reserve, err)) return false;
+    std::string why;
+    expert_store_built = false;
+    if (!expert_store_is_valid(expert_store_path, spec, fingerprint, why)) {
+        std::fprintf(stderr, "[extensa] expert store %s: %s\n", expert_store_path.c_str(), why.c_str());
+        if (!expert_store_build(expert_store_path, spec, fingerprint, /*num_threads=*/4, err)) return false;
+        if (!expert_store_is_valid(expert_store_path, spec, fingerprint, why)) {
+            err = "expert store failed validation right after building: " + why;
+            return false;
+        }
+        expert_store_built = true;
     }
+
+    // MADV_RANDOM by default: expert misses touch scattered 1.69 MiB slots, and readahead around a fault
+    // (up to read_ahead_kb, 8 MiB on WSL2) mostly fetches neighbouring experts that are never used.
+    // One-shot bulk reads (warm-cache hydration) ask for readahead explicitly via advise_willneed().
+    MapAdvice advice = MapAdvice::Random;
+    const char* advice_name = "random";
+    if (const char* env = std::getenv("EXTENSA_EXPERT_STORE_MADV")) {
+        const std::string v = env;
+        if (v == "normal") {
+            advice = MapAdvice::Normal;
+            advice_name = "normal";
+        } else if (v == "sequential") {
+            advice = MapAdvice::Sequential;
+            advice_name = "sequential";
+        } else if (v != "random") {
+            err = "invalid EXTENSA_EXPERT_STORE_MADV '" + v + "' (expected normal, random or sequential)";
+            return false;
+        }
+    }
+    if (!pinned_experts.init_file_backed(expert_store_path, kExpertStoreHeaderBytes, spec.payload_bytes(), advice, err)) {
+        return false;
+    }
+    std::fprintf(stderr, "[extensa] expert store: mapped %s (%.2f GiB, %s, madvise=%s)\n", expert_store_path.c_str(),
+                 static_cast<double>(spec.payload_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                 expert_store_built ? "built" : "reused", advice_name);
     return true;
 }
 

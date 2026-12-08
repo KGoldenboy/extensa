@@ -179,6 +179,8 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 | `--idle-sleep <SEC>` | `0` (off) | Release 100% of VRAM & host experts after `SEC` idle seconds; auto-wake on next request |
 | `--expert-profile <PATH>` | `<model_dir>/.extensa-warm-cache.bin` | Pre-warmed `40×256` hot-expert profile path |
 | `--buffered-ple` | off (`O_DIRECT`) | Use buffered page-cache I/O instead of `O_DIRECT` for the NVMe PLE table |
+| `--expert-store ram\|mmap` | `ram` | `mmap` is an opt-in fallback for hosts with less RAM than the 16.9 GiB expert arena: experts are packed once into a derived, deletable 16.9 GiB cache file and mapped read-only, so the page cache backs them instead of swap. Needs that much free disk. Linux only for now (rejected on Windows); the default `ram` path is unchanged |
+| `--expert-store-path <PATH>` | `<model_dir>/.extensa-expert-store.bin` | Expert store location (falls back to `$XDG_CACHE_HOME/extensa/` when `<model_dir>` is read-only) |
 | `--raw` / `--profile` | off | Skip chat template framing / print per-component & 40-layer GPU/CPU join latency buckets (`generate`) |
 
 ### Environment Overrides
@@ -197,6 +199,8 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 - `EXTENSA_IGPU` / `EXTENSA_IGPU_FRAC` / `EXTENSA_IGPU_MIN_U` — Opt-in zero-copy Vulkan integrated GPU MoE co-processor (`EXTENSA_IGPU=1`, default fraction `0.45` or `1.0` for low-CPU-load mode, minimum unique misses `8`)
 - `EXTENSA_DENSE_BF16` — Set to `1` to keep dense weights in raw BF16 for reference KLD measurement
 - `EXTENSA_DISABLE_THP_PIN` — Set to `1` to disable 2 MiB THP pinned host arena registration
+- `EXTENSA_EXPERT_STORE` / `EXTENSA_EXPERT_STORE_PATH` — Same as `--expert-store` / `--expert-store-path` (the flags win)
+- `EXTENSA_EXPERT_STORE_MADV` — `madvise` hint for the mapped expert store: `random` (default), `normal` or `sequential`
 
 ### HTTP Endpoints
 - `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, incremental streaming `tools` / `tool_calls` & `tool` messages, token-level forced `tool_choice` (`none` / `auto` / `required` / named function) + `parallel_tool_calls`, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)

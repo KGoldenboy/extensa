@@ -487,6 +487,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             const float f = static_cast<float>(std::atof(env_fr));
             if (f > 0.05f && f <= 1.0f) igpu_frac_ = f;
         }
+        // VK_EXT_external_memory_host imports anonymous host RAM; a file-backed expert store cannot be imported.
+        if (want_igpu && w_->pinned_experts.is_file_backed()) {
+            std::fprintf(stderr, "[extensa] iGPU MoE co-processor disabled: not supported with --expert-store mmap\n");
+            want_igpu = false;
+        }
         if (want_igpu && w_->pinned_experts.host_base() != nullptr && w_->expert_cache_slots < S::kTotalExperts) {
             std::string igpu_info;
             if (vk_igpu_.init(w_->pinned_experts.host_base(), w_->pinned_experts.capacity(), igpu_info)) {
@@ -1064,6 +1069,14 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
     const bool pinned = w_->pinned_experts.is_pinned();
+
+    // --expert-store mmap (MADV_RANDOM): queue readahead for every warm slot before the copies fault it in.
+    if (w_->pinned_experts.is_file_backed()) {
+        for (uint32_t slot = 0; slot < to_load; ++slot) {
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
+                                               S::kExpertSlotBytes);
+        }
+    }
 
     // Bulk-DMA top `to_load` hot experts over copy_stream_ (~0.25s for 3,200+ experts on PCIe Gen4!)
     for (uint32_t slot = 0; slot < to_load; ++slot) {
@@ -4022,6 +4035,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
     uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * S::kExpertSlotBytes;
+    // --expert-store mmap maps experts with MADV_RANDOM; bulk H2D copies below queue readahead first.
+    const bool file_backed_experts = w_->pinned_experts.is_file_backed();
 
     uint8_t* d_stage[kMaxStageBufs]{};
     for (uint32_t s = 0u; s < n_stage_bufs; ++s) d_stage[s] = borrow_base + off_stage[s];
@@ -4085,6 +4100,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (!blas_.set_workspace(nullptr, 0, rerr)) return false;
 
         if (!apply_prompt_seed) {
+            if (file_backed_experts) {
+                for (uint32_t s = active_slots; s < n_slots; ++s) {
+                    const int32_t gid = slot_to_expert_[s];
+                    if (gid >= 0) {
+                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
+                                                           S::kExpertSlotBytes);
+                    }
+                }
+            }
             for (uint32_t s = active_slots; s < n_slots; ++s) {
                 const int32_t gid = slot_to_expert_[s];
                 if (gid >= 0) {
@@ -4148,6 +4172,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (fill_n > 0u) {
                 std::partial_sort(cand_nonres.begin(), cand_nonres.begin() + fill_n, cand_nonres.end(),
                                   [&](uint32_t a, uint32_t b) { return expert_lrfu_[a] > expert_lrfu_[b]; });
+                if (file_backed_experts) {
+                    for (uint32_t i = 0u; i < fill_n; ++i) {
+                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(cand_nonres[i]) * S::kExpertSlotBytes,
+                                                           S::kExpertSlotBytes);
+                    }
+                }
                 for (uint32_t i = 0u; i < fill_n; ++i) {
                     const uint32_t s = free_slot_cursor_++;
                     const uint32_t gid = cand_nonres[i];
@@ -4165,6 +4195,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (want_top > 0u) {
                 std::partial_sort(cand_nonres.begin(), cand_nonres.begin() + want_top, cand_nonres.end(),
                                   [&](uint32_t a, uint32_t b) { return expert_lrfu_[a] > expert_lrfu_[b]; });
+            }
+            if (file_backed_experts) {
+                for (uint32_t i = 0u; i < want_top && active_slots + i < n_slots; ++i) {
+                    w_->pinned_experts.advise_willneed(static_cast<uint64_t>(cand_nonres[i]) * S::kExpertSlotBytes,
+                                                       S::kExpertSlotBytes);
+                }
             }
             uint32_t c_idx = 0u;
             for (uint32_t s = active_slots; s < n_slots && c_idx < want_top; ++s, ++c_idx) {
@@ -4310,6 +4346,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     auto enqueue_gids_h2d = [&](const uint32_t* gids, uint32_t count, uint32_t stage_buf) -> bool {
         uint8_t* dst_base = d_stage[stage_buf];
+        if (file_backed_experts) {
+            // --expert-store mmap (MADV_RANDOM): queue readahead for the whole wave before the copies fault it in.
+            for (uint32_t j = 0; j < count; ++j) {
+                w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gids[j]) * S::kExpertSlotBytes,
+                                                   S::kExpertSlotBytes);
+            }
+        }
         uint32_t i = 0;
         while (i < count) {
             uint32_t run_end = i + 1u;

@@ -1,3 +1,4 @@
+#include "extensa/core/expert_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
@@ -102,7 +103,12 @@ void print_usage() {
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N] [--ple-cache-mb N]\n"
         "  extensa serve       <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
         "                      [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n",
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
+        "\n"
+        "  qwen4_moe load-test, generate, dump-logits and serve also take [--expert-store ram|mmap] [--expert-store-path PATH]\n"
+        "  (or EXTENSA_EXPERT_STORE / EXTENSA_EXPERT_STORE_PATH; Linux only). mmap is an opt-in fallback for hosts with less\n"
+        "  RAM than the 16.9 GiB expert arena: experts are packed once into <model_dir>/.extensa-expert-store.bin (deletable)\n"
+        "  and paged from disk instead of swap.\n",
         mods.c_str());
 }
 
@@ -213,7 +219,8 @@ int cmd_inspect_qwen4(const std::string& model_dir, uint32_t ctx_tokens) {
     return 0;
 }
 
-int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool direct_ple) {
+int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool direct_ple,
+                        const extensa::ExpertStoreOptions& expert_store) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -226,6 +233,7 @@ int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool 
     const uint64_t free_before = dev.vram_free_bytes;
 
     Qwen4Weights w;
+    w.expert_store = expert_store;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
@@ -243,7 +251,9 @@ int cmd_load_test_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool 
                 gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
     std::printf("  Host NVFP4 Experts:     %.2f GiB (10,240 slots packed in %.2fs, pinned=%s, GPU-mapped=%s)\n",
                 gib(w.pinned_experts.capacity()), w.experts_load_sec,
-                w.pinned_experts.is_pinned() ? "yes" : "pageable-safe",
+                w.pinned_experts.is_file_backed() ? "file-backed (--expert-store mmap)"
+                : w.pinned_experts.is_pinned()    ? "yes"
+                                                  : "pageable-safe",
                 w.pinned_experts.dev_base() ? "yes" : "no");
     std::printf("  VRAM Expert Cache:      %u / %u slots (%.2f GiB, bulk-DMA verified)\n",
                 w.expert_cache_slots, Qwen4A3BShape::kTotalExperts, gib(w.expert_cache_vram.capacity()));
@@ -303,7 +313,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        uint64_t vram_headroom_mib,
                        uint32_t ple_cache_mb,
                        bool json_object_mode,
-                       const std::string& json_schema_file) {
+                       const std::string& json_schema_file,
+                       const extensa::ExpertStoreOptions& expert_store) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -375,6 +386,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
     Qwen4Weights w;
+    w.expert_store = expert_store;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
@@ -579,7 +591,8 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
                           const std::string& out_path,
                           uint32_t ctx_tokens,
                           bool direct_ple,
-                          uint32_t ple_cache_mb) {
+                          uint32_t ple_cache_mb,
+                          const extensa::ExpertStoreOptions& expert_store) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -601,6 +614,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     }
 
     Qwen4Weights w;
+    w.expert_store = expert_store;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
@@ -648,7 +662,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     uint32_t ctx_tokens,
                     bool direct_ple,
                     uint64_t vram_headroom_mib,
-                    uint32_t ple_cache_mb) {
+                    uint32_t ple_cache_mb,
+                    const extensa::ExpertStoreOptions& expert_store) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -688,6 +703,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
         auto w = std::make_unique<Qwen4Weights>();
+        w->expert_store = expert_store;
         if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
             drafter.reset();
             return nullptr;
@@ -1244,6 +1260,8 @@ int main(int argc, char** argv) {
     std::string json_schema_file;
     uint64_t vram_headroom_mib = 64;
     uint32_t ple_cache_mb = 0;
+    std::string expert_store_mode;
+    std::string expert_store_path;
     bool headroom_set = false;
 
     for (int i = 3; i < argc; ++i) {
@@ -1297,6 +1315,10 @@ int main(int argc, char** argv) {
         } else if (a == "--ple-cache-mb" && i + 1 < argc) {
             const unsigned long v = std::stoul(argv[++i]);
             ple_cache_mb = static_cast<uint32_t>(std::clamp<unsigned long>(v, 1ul, 256ul));
+        } else if (a == "--expert-store" && i + 1 < argc) {
+            expert_store_mode = argv[++i];
+        } else if (a == "--expert-store-path" && i + 1 < argc) {
+            expert_store_path = argv[++i];
         } else if (a == "--buffered-ple") {
             direct_ple = false;
         } else if (a == "--raw") {
@@ -1358,6 +1380,15 @@ int main(int argc, char** argv) {
 #ifndef EXTENSA_MODEL_INKLING2_MINI
     (void) headroom_set;
 #endif
+    extensa::ExpertStoreOptions expert_store;
+    {
+        std::string serr;
+        if (!extensa::resolve_expert_store_options(expert_store_mode, expert_store_path, expert_store, serr)) {
+            std::fprintf(stderr, "%s\n", serr.c_str());
+            return 2;
+        }
+    }
+
     if (cmd == "tokenize") {
         if (prompt.empty()) {
             std::fprintf(stderr, "tokenize requires --prompt TEXT or --prompt-file PATH\n");
@@ -1376,7 +1407,7 @@ int main(int argc, char** argv) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens);
-        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, ctx_tokens, direct_ple);
+        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, ctx_tokens, direct_ple, expert_store);
         if (cmd == "generate") {
             if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
@@ -1385,20 +1416,21 @@ int main(int argc, char** argv) {
             return cmd_generate_qwen4(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids,
                                       image_paths, effort, ctx_tokens, max_tokens, temperature, top_p, top_k,
                                       rep_penalty, seed, direct_ple, raw_prompt, profile, vram_headroom_mib,
-                                      ple_cache_mb, json_object_mode, json_schema_file);
+                                      ple_cache_mb, json_object_mode, json_schema_file, expert_store);
         }
         if (cmd == "dump-logits") {
             if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
                 std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
                 return 2;
             }
-            return cmd_dump_logits_qwen4(model_dir, prompt, pretokenized_ids, out_path, ctx_tokens, direct_ple, ple_cache_mb);
+            return cmd_dump_logits_qwen4(model_dir, prompt, pretokenized_ids, out_path, ctx_tokens, direct_ple, ple_cache_mb,
+                                         expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
             return cmd_serve_qwen4(model_dir, dflash_dir, spec_window, expert_profile, host, port, eff_name, api_key_file,
                                    idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens, direct_ple,
-                                   vram_headroom_mib, ple_cache_mb);
+                                   vram_headroom_mib, ple_cache_mb, expert_store);
         }
 #else
         std::fprintf(stderr,
@@ -1408,6 +1440,10 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     } else if (arch == ModelArch::Inkling2Mini) {
+        if (expert_store.mode == extensa::ExpertStoreMode::Mmap) {
+            std::fprintf(stderr, "error: --expert-store mmap is only implemented for qwen4_moe checkpoints\n");
+            return 2;
+        }
 #ifdef EXTENSA_MODEL_INKLING2_MINI
         const std::string eff_name = model_name.empty() ? "inkling-2-mini" : model_name;
         const uint64_t eff_headroom = headroom_set ? vram_headroom_mib : 128ull;

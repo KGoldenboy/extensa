@@ -5625,6 +5625,350 @@ void test_qwen4_vision_and_multimodal() {
     std::printf("[PASS] qwen4_vision_and_multimodal (PNG/JPEG/PPM/BMP, smart_resize, 3D mRoPE, ViT CUDA parity, OpenAI+Anthropic)\n");
 }
 
+// Verify bit-exact parity of overlapped `commit_stream_` GDN/PLE/QSA-tail commit + concurrent CUDA-graphed
+// disjoint work on `stream_` vs synchronous commit, across repeated linear & Branch-B rounds, mid-sequence
+// checkpoint save/restore, and post-commit reset() synchronization.
+void test_stream_aux_overlapped_gdn_commit() {
+    using namespace extensa;
+    namespace K = models::qwen4_moe::kernels;
+    std::string err;
+
+    constexpr uint32_t kNL = 4u;
+    constexpr uint32_t kHK = 4u;
+    constexpr uint32_t kHV = 8u;
+    constexpr uint32_t kS = 128u;
+    constexpr uint32_t kKD = kHK * kS;
+    constexpr uint32_t kVD = kHV * kS;
+    constexpr uint32_t kQKV = 2u * kKD + kVD;
+    constexpr uint32_t kW = 8u;
+    constexpr uint32_t kHC = 1024u;
+    constexpr uint32_t kIdxTailFloats = 3u * 128u * 2u;  // 2 QSA layers' tail
+    constexpr uint32_t kDraftRows = 8u;
+    constexpr uint32_t kDraftHidden = 2048u;
+
+    const uint64_t gdn_layer_floats = static_cast<uint64_t>(kHV) * kS * kS;
+    const uint64_t gdn_state_floats = static_cast<uint64_t>(kNL) * gdn_layer_floats;
+    const uint64_t conv_layer_floats = static_cast<uint64_t>(kQKV) * 3u;
+    const uint64_t conv_hist_floats = static_cast<uint64_t>(kNL) * conv_layer_floats;
+    const uint64_t ple_hist_floats = static_cast<uint64_t>(kHC) * 9u;
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+
+    auto alloc_f32 = [&](uint64_t count) -> float* {
+        return static_cast<float*>(arena.alloc(count * sizeof(float), 256));
+    };
+
+    // Contiguous state layout mirroring Qwen4Engine (`d_state_base_` -> gdn_state, conv_hist, ple_hist, idx_tail)
+    struct StateBufs {
+        uint8_t* base{nullptr};
+        uint64_t total_bytes{0};
+        float* gdn_state{nullptr};
+        float* conv_hist{nullptr};
+        float* ple_hist{nullptr};
+        float* idx_tail{nullptr};
+        float* verify_conv_in{nullptr};
+        float* verify_qkv{nullptr};
+        float* verify_gate{nullptr};
+        float* verify_beta{nullptr};
+        float* verify_ple_norm{nullptr};
+        float* verify_idx_snaps{nullptr};  // [kW, kIdxTailFloats]
+        float* gdn_out{nullptr};           // [kNL, kW, kVD]
+        float* gdn_scr{nullptr};           // [kW, kVD]
+        float* ple_R{nullptr};             // [kW, kHC]
+    };
+
+    auto alloc_state_set = [&]() -> StateBufs {
+        StateBufs b{};
+        const uint64_t start = align_up(arena.used(), 256);
+        b.gdn_state = alloc_f32(gdn_state_floats);
+        b.conv_hist = alloc_f32(conv_hist_floats);
+        b.ple_hist = alloc_f32(ple_hist_floats);
+        b.idx_tail = alloc_f32(kIdxTailFloats);
+        b.base = arena.base() + start;
+        b.total_bytes = arena.used() - start;
+
+        b.verify_conv_in = alloc_f32(static_cast<uint64_t>(kNL) * kW * kQKV);
+        b.verify_qkv = alloc_f32(static_cast<uint64_t>(kNL) * kW * kQKV);
+        b.verify_gate = alloc_f32(static_cast<uint64_t>(kNL) * kW * kHV);
+        b.verify_beta = alloc_f32(static_cast<uint64_t>(kNL) * kW * kHV);
+        b.verify_ple_norm = alloc_f32(static_cast<uint64_t>(kW) * kHC);
+        b.verify_idx_snaps = alloc_f32(static_cast<uint64_t>(kW) * kIdxTailFloats);
+        b.gdn_out = alloc_f32(static_cast<uint64_t>(kNL) * kW * kVD);
+        b.gdn_scr = alloc_f32(static_cast<uint64_t>(kW) * kVD);
+        b.ple_R = alloc_f32(static_cast<uint64_t>(kW) * kHC);
+        return b;
+    };
+
+    StateBufs ref = alloc_state_set();
+    StateBufs ovl = alloc_state_set();
+    EXTENSA_ASSERT(ref.total_bytes == ovl.total_bytes);
+
+    // Immutable shared weights + disjoint concurrent "drafter" scratch buffers
+    float* d_conv_w = alloc_f32(static_cast<uint64_t>(kNL) * kQKV * 4u);
+    float* d_ple_w = alloc_f32(static_cast<uint64_t>(kHC) * 4u);
+    float* d_ple_gated = alloc_f32(static_cast<uint64_t>(kW) * kHC);
+    float* d_draft_in = alloc_f32(static_cast<uint64_t>(kDraftRows) * kDraftHidden);
+    float* d_draft_w = alloc_f32(kDraftHidden);
+    float* d_draft_out = alloc_f32(static_cast<uint64_t>(kDraftRows) * kDraftHidden);
+
+    std::mt19937 rng(7741);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    std::vector<float> h_conv_w(static_cast<size_t>(kNL) * kQKV * 4u);
+    std::vector<float> h_ple_w(static_cast<size_t>(kHC) * 4u);
+    std::vector<float> h_ple_gated(static_cast<size_t>(kW) * kHC);
+    std::vector<float> h_draft_in(static_cast<size_t>(kDraftRows) * kDraftHidden);
+    std::vector<float> h_draft_w(kDraftHidden);
+    for (float& v : h_conv_w) v = nd(rng);
+    for (float& v : h_ple_w) v = nd(rng);
+    for (float& v : h_ple_gated) v = nd(rng);
+    for (float& v : h_draft_in) v = nd(rng);
+    for (float& v : h_draft_w) v = 1.0f + 0.1f * nd(rng);
+
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_conv_w, h_conv_w.data(), h_conv_w.size() * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ple_w, h_ple_w.data(), h_ple_w.size() * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ple_gated, h_ple_gated.data(), h_ple_gated.size() * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_draft_in, h_draft_in.data(), h_draft_in.size() * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_draft_w, h_draft_w.data(), h_draft_w.size() * 4u, err), err.c_str());
+
+    // Initialize identical non-zero initial states for both ref and ovl
+    std::vector<uint8_t> h_init_state(ref.total_bytes, 0);
+    {
+        auto* fp = reinterpret_cast<float*>(h_init_state.data());
+        for (size_t i = 0; i < ref.total_bytes / sizeof(float); ++i) fp[i] = nd(rng) * 0.2f;
+    }
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(ref.base, h_init_state.data(), ref.total_bytes, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(ovl.base, h_init_state.data(), ovl.total_bytes, err), err.c_str());
+
+    void* main_stream = nullptr;
+    void* commit_stream = nullptr;
+    void* ev_fork = nullptr;
+    void* ev_done = nullptr;
+    void* draft_graph = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_create(commit_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_event_create_disable_timing(ev_fork, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_event_create_disable_timing(ev_done, err), err.c_str());
+
+    struct RoundSpec {
+        uint32_t acc;
+        uint32_t branch_split;  // 0 = linear, >0 = 2-branch fork at anchor
+        uint32_t branch_b_commit;
+    };
+    const RoundSpec rounds[] = {
+        {5u, 0u, 0u},  // Round 0: partial linear accept
+        {1u, 0u, 0u},  // Round 1: anchor-only accept
+        {8u, 0u, 0u},  // Round 2: full window accept (acc == W)
+        {3u, 5u, 5u},  // Round 3: Branch B win -> checkpoint boundary
+        {6u, 0u, 0u},  // Round 4: post-checkpoint linear accept
+        {4u, 5u, 5u},  // Round 5: post-checkpoint Branch B win -> restore back to Round 3 & replay 4-5!
+        {2u, 0u, 0u},  // Round 6: replay verify
+        {7u, 0u, 0u},  // Round 7: final round
+    };
+
+    // Pre-generate deterministic per-round verify inputs so replaying rounds 4..5 after restore uses exact same inputs
+    struct RoundInputs {
+        std::vector<float> conv_in;
+        std::vector<float> gate;
+        std::vector<float> beta;
+        std::vector<float> ple_norm;
+        std::vector<float> ple_R0;
+        std::vector<float> idx_snaps;
+    };
+    std::vector<RoundInputs> r_in(sizeof(rounds) / sizeof(rounds[0]));
+    for (auto& ri : r_in) {
+        ri.conv_in.resize(static_cast<size_t>(kNL) * kW * kQKV);
+        ri.gate.resize(static_cast<size_t>(kNL) * kW * kHV);
+        ri.beta.resize(static_cast<size_t>(kNL) * kW * kHV);
+        ri.ple_norm.resize(static_cast<size_t>(kW) * kHC);
+        ri.ple_R0.resize(static_cast<size_t>(kW) * kHC);
+        ri.idx_snaps.resize(static_cast<size_t>(kW) * kIdxTailFloats);
+        for (float& v : ri.conv_in) v = nd(rng);
+        for (float& v : ri.gate) v = -0.15f - std::fabs(nd(rng)) * 0.25f;
+        for (float& v : ri.beta) v = 0.1f + 0.3f * std::fabs(nd(rng));
+        for (float& v : ri.ple_norm) v = nd(rng);
+        for (float& v : ri.ple_R0) v = nd(rng);
+        for (float& v : ri.idx_snaps) v = nd(rng);
+    }
+
+    auto run_verify_only = [&](StateBufs& b, const RoundInputs& ri, uint32_t branch_split, void* st) {
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(b.verify_conv_in, ri.conv_in.data(), ri.conv_in.size() * 4u, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(b.verify_gate, ri.gate.data(), ri.gate.size() * 4u, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(b.verify_beta, ri.beta.data(), ri.beta.size() * 4u, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(b.verify_ple_norm, ri.ple_norm.data(), ri.ple_norm.size() * 4u, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(b.ple_R, ri.ple_R0.data(), ri.ple_R0.size() * 4u, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(b.verify_idx_snaps, ri.idx_snaps.data(), ri.idx_snaps.size() * 4u, st, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(K::ple_dilated_conv_residual_window(
+            b.ple_hist, b.verify_ple_norm, d_ple_w, d_ple_gated, b.ple_R, kHC, kW, st, err,
+            nullptr, 0, 0, /*write_hist=*/false, branch_split), err.c_str());
+        for (uint32_t g = 0u; g < kNL; ++g) {
+            float* cin = b.verify_conv_in + static_cast<size_t>(g) * kW * kQKV;
+            float* qkv = b.verify_qkv + static_cast<size_t>(g) * kW * kQKV;
+            float* gt = b.verify_gate + static_cast<size_t>(g) * kW * kHV;
+            float* bt = b.verify_beta + static_cast<size_t>(g) * kW * kHV;
+            float* out = b.gdn_out + static_cast<size_t>(g) * kW * kVD;
+            EXTENSA_ASSERT_MSG(K::gdn_conv_silu_window(
+                b.conv_hist + static_cast<size_t>(g) * conv_layer_floats, cin,
+                d_conv_w + static_cast<size_t>(g) * kQKV * 4u, qkv, kW, kQKV,
+                nullptr, 0, 0, st, err, /*write_hist=*/false, branch_split), err.c_str());
+            EXTENSA_ASSERT_MSG(K::gdn_recurrent_window(
+                b.gdn_state + static_cast<size_t>(g) * gdn_layer_floats, qkv, gt, bt, out,
+                kW, kQKV, kKD, kHK, kHV, st, err, nullptr, nullptr, 1e-6f,
+                /*write_state=*/false, b.gdn_scr, branch_split), err.c_str());
+        }
+    };
+
+    auto run_commit = [&](StateBufs& b, const RoundSpec& rs, void* st) {
+        EXTENSA_ASSERT_MSG(K::gdn_commit_all_layers(
+            b.gdn_state, gdn_layer_floats, b.verify_qkv, b.verify_gate, b.verify_beta,
+            kNL, kW, rs.acc, kQKV, kKD, kHK, kHV, st, err, rs.branch_b_commit), err.c_str());
+        EXTENSA_ASSERT_MSG(K::gdn_commit_conv_hist_all_layers(
+            b.conv_hist, conv_layer_floats, b.verify_conv_in,
+            kNL, kW, rs.acc, kQKV, st, err, rs.branch_b_commit), err.c_str());
+        EXTENSA_ASSERT_MSG(K::ple_commit_hist_window(
+            b.ple_hist, b.verify_ple_norm, rs.acc, kHC, st, err, rs.branch_b_commit), err.c_str());
+        const uint32_t snap_idx = (rs.branch_b_commit > 0u) ? 0u : (rs.acc - 1u);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2d_async(
+            b.idx_tail, b.verify_idx_snaps + static_cast<size_t>(snap_idx) * kIdxTailFloats,
+            kIdxTailFloats * sizeof(float), st, err), err.c_str());
+    };
+
+    // Simulate concurrent DFlash2 commit + CUDA-graphed draft on main_stream while commit_stream runs!
+    auto run_concurrent_draft_sim = [&]() {
+        // Un-graphed work (simulates drafter_->commit)
+        EXTENSA_ASSERT_MSG(K::rmsnorm_per_stream(
+            d_draft_in, d_draft_w, d_draft_out, kDraftHidden, 1u, 1e-6f, main_stream, err, kDraftRows), err.c_str());
+        // Capture CUDA graph on main_stream while commit_stream is actively executing!
+        if (!draft_graph) {
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(main_stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_begin_capture(main_stream, err), err.c_str());
+            for (int iter = 0; iter < 6; ++iter) {
+                EXTENSA_ASSERT_MSG(K::rmsnorm_per_stream(
+                    d_draft_in, d_draft_w, d_draft_out, kDraftHidden, 1u, 1e-6f, main_stream, err, kDraftRows), err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(cuda_stream_end_capture_instantiate(main_stream, draft_graph, err), err.c_str());
+        }
+        EXTENSA_ASSERT_MSG(cuda_graph_launch(draft_graph, main_stream, err), err.c_str());
+        // Sync ONLY main_stream (matching DFlash2Drafter::draft), leaving commit_stream running!
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(main_stream, err), err.c_str());
+    };
+
+    bool commit_pending = false;
+    std::vector<uint8_t> ckpt_ref(ref.total_bytes), ckpt_ovl(ovl.total_bytes);
+    std::vector<uint8_t> post5_ovl_first(ovl.total_bytes);
+    std::vector<float> out_ref(static_cast<size_t>(kNL) * kW * kVD);
+    std::vector<float> out_ovl(static_cast<size_t>(kNL) * kW * kVD);
+    std::vector<float> ple_ref(static_cast<size_t>(kW) * kHC);
+    std::vector<float> ple_ovl(static_cast<size_t>(kW) * kHC);
+
+    auto execute_round = [&](size_t r_idx) {
+        const RoundSpec& rs = rounds[r_idx];
+        const RoundInputs& ri = r_in[r_idx];
+
+        // 1. Synchronous reference path on main_stream
+        run_verify_only(ref, ri, rs.branch_split, main_stream);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(out_ref.data(), ref.gdn_out, out_ref.size() * 4u, main_stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(ple_ref.data(), ref.ple_R, ple_ref.size() * 4u, main_stream, err), err.c_str());
+        run_commit(ref, rs, main_stream);
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(main_stream, err), err.c_str());
+
+        // 2. Overlapped path: join previous commit_stream -> verify on main_stream -> fork commit_stream || draft on main_stream
+        if (commit_pending) {
+            EXTENSA_ASSERT_MSG(cuda_stream_wait_event(main_stream, ev_done, err), err.c_str());
+            commit_pending = false;
+        }
+        run_verify_only(ovl, ri, rs.branch_split, main_stream);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(out_ovl.data(), ovl.gdn_out, out_ovl.size() * 4u, main_stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(ple_ovl.data(), ovl.ple_R, ple_ovl.size() * 4u, main_stream, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(cuda_event_record(ev_fork, main_stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_wait_event(commit_stream, ev_fork, err), err.c_str());
+        run_commit(ovl, rs, commit_stream);
+        EXTENSA_ASSERT_MSG(cuda_event_record(ev_done, commit_stream, err), err.c_str());
+        commit_pending = true;
+
+        // Run concurrent disjoint CUDA-graphed work on main_stream without syncing commit_stream!
+        run_concurrent_draft_sim();
+
+        // Verify outputs from this round match BITWISE!
+        EXTENSA_ASSERT(std::memcmp(out_ref.data(), out_ovl.data(), out_ref.size() * sizeof(float)) == 0);
+        EXTENSA_ASSERT(std::memcmp(ple_ref.data(), ple_ovl.data(), ple_ref.size() * sizeof(float)) == 0);
+    };
+
+    // Rounds 0..3
+    for (size_t r = 0; r <= 3u; ++r) execute_round(r);
+
+    // Mid-sequence checkpoint save while commit_pending == true!
+    EXTENSA_ASSERT(commit_pending);
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(commit_stream, err), err.c_str());
+    commit_pending = false;
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(ckpt_ref.data(), ref.base, ref.total_bytes, main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(ckpt_ovl.data(), ovl.base, ovl.total_bytes, main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(main_stream, err), err.c_str());
+    EXTENSA_ASSERT(std::memcmp(ckpt_ref.data(), ckpt_ovl.data(), ref.total_bytes) == 0);
+
+    // Rounds 4..5, snapshot post-5 state
+    execute_round(4u);
+    execute_round(5u);
+    EXTENSA_ASSERT(commit_pending);
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(commit_stream, err), err.c_str());
+    commit_pending = false;
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(post5_ovl_first.data(), ovl.base, ovl.total_bytes, err), err.c_str());
+
+    // Leave a commit pending, then test checkpoint restore synchronization!
+    execute_round(6u);
+    EXTENSA_ASSERT(commit_pending);
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(commit_stream, err), err.c_str());
+    commit_pending = false;
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(ref.base, ckpt_ref.data(), ref.total_bytes, main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(ovl.base, ckpt_ovl.data(), ovl.total_bytes, main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(main_stream, err), err.c_str());
+
+    // Replay rounds 4..5 after restore and verify bitwise parity with first pass + sync ref!
+    execute_round(4u);
+    execute_round(5u);
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(commit_stream, err), err.c_str());
+    commit_pending = false;
+    std::vector<uint8_t> final_ref(ref.total_bytes), final_ovl(ovl.total_bytes);
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(final_ref.data(), ref.base, ref.total_bytes, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(final_ovl.data(), ovl.base, ovl.total_bytes, err), err.c_str());
+    EXTENSA_ASSERT(std::memcmp(final_ref.data(), final_ovl.data(), ref.total_bytes) == 0);
+    EXTENSA_ASSERT(std::memcmp(post5_ovl_first.data(), final_ovl.data(), ovl.total_bytes) == 0);
+
+    // Continue through rounds 6..7 and test reset() synchronization while commit_pending == true!
+    execute_round(6u);
+    execute_round(7u);
+    EXTENSA_ASSERT(commit_pending);
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(commit_stream, err), err.c_str());
+    commit_pending = false;
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(final_ref.data(), ref.base, ref.total_bytes, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(final_ovl.data(), ovl.base, ovl.total_bytes, err), err.c_str());
+    EXTENSA_ASSERT(std::memcmp(final_ref.data(), final_ovl.data(), ref.total_bytes) == 0);
+
+    // Re-launch an async commit on commit_stream, then immediately perform reset() sync + zeroing
+    EXTENSA_ASSERT_MSG(cuda_event_record(ev_fork, main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_wait_event(commit_stream, ev_fork, err), err.c_str());
+    run_commit(ovl, rounds[0], commit_stream);
+    EXTENSA_ASSERT_MSG(cuda_event_record(ev_done, commit_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(commit_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(ovl.base, ovl.total_bytes, main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(main_stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(final_ovl.data(), ovl.base, ovl.total_bytes, err), err.c_str());
+    for (uint8_t byte : final_ovl) {
+        EXTENSA_ASSERT(byte == 0u);
+    }
+
+    if (draft_graph) cuda_graph_exec_destroy(draft_graph);
+    cuda_event_destroy(ev_fork);
+    cuda_event_destroy(ev_done);
+    cuda_stream_destroy(commit_stream);
+    cuda_stream_destroy(main_stream);
+
+    std::printf("[PASS] stream_aux_overlapped_gdn_commit (8 rounds linear+branchB, CUDA-graph overlap, ckpt save/restore, reset, bitwise 0-diff)\n");
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_INKLING2_MINI
@@ -6049,6 +6393,7 @@ int main() {
     test_stage6_sam_v16_and_vram_idx_pool();
     test_top3_vk_igpu_nvfp4_parity();
     test_top3_branching_tree_verify();
+    test_stream_aux_overlapped_gdn_commit();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();

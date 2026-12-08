@@ -365,6 +365,13 @@ bool cuda_event_create(void*& out_event, std::string& err) {
     return true;
 }
 
+bool cuda_event_create_disable_timing(void*& out_event, std::string& err) {
+    cudaEvent_t ev = nullptr;
+    if (!check_cuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreateWithFlags", err)) return false;
+    out_event = static_cast<void*>(ev);
+    return true;
+}
+
 void cuda_event_destroy(void* event) {
     if (event != nullptr) cudaEventDestroy(static_cast<cudaEvent_t>(event));
 }

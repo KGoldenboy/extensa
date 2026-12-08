@@ -272,7 +272,10 @@ private:
                                int32_t base_prev2,
                                size_t base_hist_size,
                                const int32_t* verify_ids,
+                               void* target_stream,
                                std::string& err);
+    bool wait_commit_on_stream(std::string& err);
+    bool sync_commit_stream(std::string& err);
 
     Qwen4Weights* w_{nullptr};
     DFlash2Drafter* drafter_{nullptr};
@@ -323,6 +326,7 @@ private:
 
     void* stream_{nullptr};
     void* copy_stream_{nullptr};
+    void* commit_stream_{nullptr};
     void* ev_router_{nullptr};
     void* ev_a_{nullptr};
     void* ev_b_{nullptr};
@@ -331,6 +335,9 @@ private:
     void* ev_combine_done_{nullptr};
     void* ev_promo_wait_{nullptr};
     void* ev_promo_batch_done_{nullptr};
+    void* ev_commit_fork_{nullptr};
+    void* ev_commit_done_{nullptr};
+    bool commit_pending_{false};
     bool profile_{false};
     uint32_t spec_window_{8};
     uint32_t draft_oov_rej_{0};

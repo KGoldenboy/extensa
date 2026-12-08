@@ -123,6 +123,7 @@ bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err);
 bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err);
 void cuda_free_pinned_small(void* host_ptr);
 bool cuda_event_create(void*& out_event, std::string& err);
+bool cuda_event_create_disable_timing(void*& out_event, std::string& err);
 void cuda_event_destroy(void* event);
 bool cuda_event_record(void* event, void* stream, std::string& err);
 bool cuda_event_sync(void* event, std::string& err);

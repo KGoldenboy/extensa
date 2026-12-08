@@ -69,6 +69,11 @@ PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb) {
 Qwen4Engine::~Qwen4Engine() { release(); }
 
 void Qwen4Engine::release() {
+    if (commit_stream_) {
+        std::string ignore_err;
+        (void) cuda_stream_sync(commit_stream_, ignore_err);
+    }
+    commit_pending_ = false;
     vision_.release();
     cpu_pool_.shutdown();
     blas_.release();
@@ -79,12 +84,15 @@ void Qwen4Engine::release() {
     if (ev_combine_done_) { cuda_event_destroy(ev_combine_done_); ev_combine_done_ = nullptr; }
     if (ev_promo_wait_) { cuda_event_destroy(ev_promo_wait_); ev_promo_wait_ = nullptr; }
     if (ev_promo_batch_done_) { cuda_event_destroy(ev_promo_batch_done_); ev_promo_batch_done_ = nullptr; }
+    if (ev_commit_fork_) { cuda_event_destroy(ev_commit_fork_); ev_commit_fork_ = nullptr; }
+    if (ev_commit_done_) { cuda_event_destroy(ev_commit_done_); ev_commit_done_ = nullptr; }
     if (ev_router_) { cuda_event_destroy(ev_router_); ev_router_ = nullptr; }
     for (auto& ps : promo_ring_) {
         if (ps.ev_wait) { cuda_event_destroy(ps.ev_wait); ps.ev_wait = nullptr; }
         if (ps.ev_done) { cuda_event_destroy(ps.ev_done); ps.ev_done = nullptr; }
         ps.active = false;
     }
+    if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
     if (stream_) {
         cuda_stream_destroy(stream_);
@@ -133,6 +141,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
+    if (!cuda_stream_create(commit_stream_, err)) return false;
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -141,6 +150,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create(ev_combine_done_, err)) return false;
     if (!cuda_event_create(ev_promo_wait_, err)) return false;
     if (!cuda_event_create(ev_promo_batch_done_, err)) return false;
+    if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
+    if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
+    commit_pending_ = false;
     if (!blas_.init(stream_, err)) return false;
     for (auto& ps : promo_ring_) {
         if (!cuda_event_create(ps.ev_wait, err)) return false;
@@ -542,6 +554,23 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     return reset(err);
 }
 
+bool Qwen4Engine::wait_commit_on_stream(std::string& err) {
+    if (!commit_pending_) return true;
+    if (!cuda_stream_wait_event(stream_, ev_commit_done_, err)) return false;
+    commit_pending_ = false;
+    return true;
+}
+
+bool Qwen4Engine::sync_commit_stream(std::string& err) {
+    if (!commit_stream_) {
+        commit_pending_ = false;
+        return true;
+    }
+    if (!cuda_stream_sync(commit_stream_, err)) return false;
+    commit_pending_ = false;
+    return true;
+}
+
 bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
@@ -552,7 +581,8 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
         return false;
     }
 
-    // Drain any in-flight LRFU promotions before reclaiming tail expert slots!
+    // Drain any in-flight overlapped state commit & LRFU promotions before mutating KV pages or tail expert slots!
+    if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(copy_stream_, err)) return false;
     for (auto& ps : promo_ring_) {
@@ -692,6 +722,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
 
 bool Qwen4Engine::release_kv_pages(std::string& err) {
     if (allocated_kv_pages_ == 0u) return true;
+    if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
     for (uint32_t i = 0; i < allocated_kv_pages_; ++i) {
@@ -862,6 +893,7 @@ void Qwen4Engine::ngram_rebuild() {
 }
 
 bool Qwen4Engine::reset(std::string& err) {
+    if (!sync_commit_stream(err)) return false;
     pos_ = 0;
     rope_delta_ = 0;
     has_multimodal_history_ = false;
@@ -886,6 +918,7 @@ bool Qwen4Engine::reset(std::string& err) {
 bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     using KV = kernels::QsaKvView;
     if (history_tokens_.empty() || pos_ <= 0) return true;
+    if (!sync_commit_stream(err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
 
     const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
@@ -961,6 +994,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
         err = "invalid checkpoint entry";
         return false;
     }
+    if (!sync_commit_stream(err)) return false;
     if (!release_kv_pages(err)) return false;
     if (cp.pos > 0) {
         if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err)) return false;
@@ -1749,6 +1783,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         err = "token_id out of vocab range: " + std::to_string(token_id);
         return false;
     }
+    if (!wait_commit_on_stream(err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + 1u, err)) return false;
 
     const float eps = w_->config.rms_norm_eps;
@@ -2421,6 +2456,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return false;
     }
 
+    if (!wait_commit_on_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/verify_mode, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
     // Stage 5B: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round!
@@ -2843,10 +2879,12 @@ bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
                                         int32_t base_prev2,
                                         size_t base_hist_size,
                                         const int32_t* verify_ids,
+                                        void* target_stream,
                                         std::string& err) {
     // 1. Pre-verify 30-layer GDN states, GDN conv histories, and PLE history are immutable & committed directly!
     // 2. Restore ONLY the 15 KB QSA idx_tail from post-(accepted-1) snapshot (~0.001 ms!)
-    if (!cuda_copy_d2d_async(d_idx_tail_base_, d_verify_idx_tail_snaps_[accepted - 1u], idx_tail_total_bytes_, stream_, err))
+    if (!cuda_copy_d2d_async(d_idx_tail_base_, d_verify_idx_tail_snaps_[accepted - 1u], idx_tail_total_bytes_,
+                             target_stream, err))
         return false;
 
     // 3. Rewind host position, history & n-gram predecessors
@@ -3789,70 +3827,87 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         out_tokens.push_back(bonus_tok);
     }
 
-    // 5. ReplaySSM + Stage 4 R4 immutable commits (linear or winning Branch B!)
+    // 5. ReplaySSM + Stage 4 R4 immutable commits on dedicated commit_stream_ (linear or winning Branch B!),
+    //    fully overlapped behind drafter_->commit(...) + next-round drafter_->draft(...) on stream_!
     const uint32_t branch_b_commit = (win_branch == 1u && accepted > 1u) ? V_A : 0u;
     {
         const auto t_r0 = Clock::now();
-        if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
-                                            gdn_state_layer_stride_floats_,
-                                            d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
-                                            S::kGdnQkvDim, S::kGdnKeyDim,
-                                            S::kGdnKeyHeads, S::kGdnValHeads, stream_, err, branch_b_commit)) {
-            return false;
-        }
-        if (!kernels::gdn_commit_conv_hist_all_layers(d_gdn_conv_hist_[0],
-                                                      gdn_conv_layer_stride_floats_,
-                                                      d_verify_gdn_conv_in_,
-                                                      S::kNumGdnLayers, kMaxVerifyWindow, accepted,
-                                                      S::kGdnQkvDim, stream_, err, branch_b_commit)) {
-            return false;
-        }
-        if (!kernels::ple_commit_hist_window(d_ple_hist_, d_verify_ple_norm_, accepted, S::kHcStreamDim,
-                                             stream_, err, branch_b_commit)) {
-            return false;
-        }
-        if (branch_b_commit > 0u) {
-            // Compact winning Branch B QSA KV slots + replay QSA indexer from exact post-anchor snapshot!
-            if (!cuda_copy_d2d_async(d_idx_tail_base_, d_verify_idx_tail_snaps_[0], idx_tail_total_bytes_, stream_, err)) {
+        auto launch_deferred_commit = [&]() -> bool {
+            if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
+            if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return false;
+            if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
+                                                gdn_state_layer_stride_floats_,
+                                                d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                                                S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                S::kGdnQkvDim, S::kGdnKeyDim,
+                                                S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
                 return false;
             }
-            const uint32_t n_move = accepted - 1u;
-            uint32_t qsa_i = 0u;
-            for (uint32_t l = 0u; l < S::kNumLayers; ++l) {
-                if (!w_->layers[l].is_qsa) continue;
-                const auto kv = kv_view(qsa_i);
-                if (!kernels::qsa_compact_branch_b_kv(nullptr, nullptr, nullptr, nullptr,
-                                                      base_pos, V_A, n_move, S::kQsaKvHeads, S::kQsaHeadDim,
-                                                      stream_, err, kv)) {
-                    return false;
-                }
-                const float* b_idx_k = d_verify_qsa_idx_k_ +
-                                       (static_cast<size_t>(qsa_i) * kMaxVerifyWindow + V_A) * S::kIdxHeadDim;
-                if (!kernels::qsa_indexer_append_k_window(b_idx_k, S::kIdxHeadDim, 0u, w_->layers[l].idx_k_ln,
-                                                          d_idx_tail_[qsa_i], nullptr,
-                                                          base_pos + 1, n_move, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                          w_->config.rms_norm_eps, w_->config.rope_theta,
-                                                          nullptr, 0, 0, stream_, err, kv, 0u, nullptr, rope_delta_)) {
-                    return false;
-                }
-                ++qsa_i;
-            }
-            pos_ = base_pos + static_cast<int32_t>(accepted);
-            history_tokens_.resize(base_hist_size);
-            history_tokens_.push_back(anchor_tok);
-            for (uint32_t t = 0u; t < n_move; ++t) history_tokens_.push_back(branch_b_ids[t]);
-            prev_tok1_ = base_prev1;
-            prev_tok2_ = base_prev2;
-            for (uint32_t t = 0u; t < accepted; ++t) {
-                prev_tok2_ = prev_tok1_;
-                prev_tok1_ = history_tokens_[base_hist_size + t];
-            }
-            ++stats_.spec_branch_b_wins;
-        } else if (accepted < V) {
-            if (!rollback_verify_state(accepted, base_pos, base_prev1, base_prev2, base_hist_size, verify_ids, err)) {
+            if (!kernels::gdn_commit_conv_hist_all_layers(d_gdn_conv_hist_[0],
+                                                          gdn_conv_layer_stride_floats_,
+                                                          d_verify_gdn_conv_in_,
+                                                          S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                          S::kGdnQkvDim, commit_stream_, err, branch_b_commit)) {
                 return false;
             }
+            if (!kernels::ple_commit_hist_window(d_ple_hist_, d_verify_ple_norm_, accepted, S::kHcStreamDim,
+                                                 commit_stream_, err, branch_b_commit)) {
+                return false;
+            }
+            if (branch_b_commit > 0u) {
+                // Compact winning Branch B QSA KV slots + replay QSA indexer from exact post-anchor snapshot!
+                if (!cuda_copy_d2d_async(d_idx_tail_base_, d_verify_idx_tail_snaps_[0], idx_tail_total_bytes_,
+                                         commit_stream_, err)) {
+                    return false;
+                }
+                const uint32_t n_move = accepted - 1u;
+                uint32_t qsa_i = 0u;
+                for (uint32_t l = 0u; l < S::kNumLayers; ++l) {
+                    if (!w_->layers[l].is_qsa) continue;
+                    const auto kv = kv_view(qsa_i);
+                    if (!kernels::qsa_compact_branch_b_kv(nullptr, nullptr, nullptr, nullptr,
+                                                          base_pos, V_A, n_move, S::kQsaKvHeads, S::kQsaHeadDim,
+                                                          commit_stream_, err, kv)) {
+                        return false;
+                    }
+                    const float* b_idx_k = d_verify_qsa_idx_k_ +
+                                           (static_cast<size_t>(qsa_i) * kMaxVerifyWindow + V_A) * S::kIdxHeadDim;
+                    if (!kernels::qsa_indexer_append_k_window(b_idx_k, S::kIdxHeadDim, 0u, w_->layers[l].idx_k_ln,
+                                                              d_idx_tail_[qsa_i], nullptr,
+                                                              base_pos + 1, n_move, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                              w_->config.rms_norm_eps, w_->config.rope_theta,
+                                                              nullptr, 0, 0, commit_stream_, err, kv, 0u, nullptr,
+                                                              rope_delta_)) {
+                        return false;
+                    }
+                    ++qsa_i;
+                }
+                pos_ = base_pos + static_cast<int32_t>(accepted);
+                history_tokens_.resize(base_hist_size);
+                history_tokens_.push_back(anchor_tok);
+                for (uint32_t t = 0u; t < n_move; ++t) history_tokens_.push_back(branch_b_ids[t]);
+                prev_tok1_ = base_prev1;
+                prev_tok2_ = base_prev2;
+                for (uint32_t t = 0u; t < accepted; ++t) {
+                    prev_tok2_ = prev_tok1_;
+                    prev_tok1_ = history_tokens_[base_hist_size + t];
+                }
+                ++stats_.spec_branch_b_wins;
+            } else if (accepted < V) {
+                if (!rollback_verify_state(accepted, base_pos, base_prev1, base_prev2, base_hist_size, verify_ids,
+                                           commit_stream_, err)) {
+                    return false;
+                }
+            }
+            if (!cuda_event_record(ev_commit_done_, commit_stream_, err)) return false;
+            commit_pending_ = true;
+            return true;
+        };
+        if (!launch_deferred_commit()) {
+            std::string ignore_err;
+            (void) cuda_stream_sync(commit_stream_, ignore_err);
+            commit_pending_ = false;
+            return false;
         }
         ngram_index_range(base_hist_size, base_hist_size + accepted);
         stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
@@ -3923,7 +3978,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         return false;
     }
 
-    // Drain any in-flight LRFU promotions & ensure stream_ is done with tail expert slots before borrowing them!
+    // Drain any in-flight overlapped state commit & LRFU promotions & ensure stream_ is done with tail expert slots before borrowing them!
+    if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(copy_stream_, err)) return false;
     for (auto& ps : promo_ring_) {

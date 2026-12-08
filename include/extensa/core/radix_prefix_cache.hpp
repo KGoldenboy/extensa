@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -45,6 +48,16 @@ struct RadixCacheStats {
     uint64_t misses{0};
     uint64_t cached_tokens_total{0};
     uint64_t evictions{0};
+    // Optional NVMe-backed disk persistence stats
+    bool disk_enabled{false};
+    uint32_t disk_checkpoints{0};
+    uint64_t disk_bytes{0};
+    uint64_t disk_budget_bytes{0};
+    uint64_t disk_saves{0};
+    uint64_t disk_hits{0};
+    uint64_t disk_evictions{0};
+    uint64_t disk_corrupt_deleted{0};
+    uint64_t disk_skipped_low_space{0};
 };
 
 class RadixPrefixCache {
@@ -321,6 +334,167 @@ private:
     uint64_t misses_{0};
     uint64_t cached_tokens_total_{0};
     uint64_t evictions_{0};
+};
+
+// Fast 4-lane 64-bit streaming hash/checksum (memory-bandwidth speed for 100-300 MiB checkpoints).
+class FastHash64 {
+public:
+    explicit FastHash64(uint64_t seed = 0x9E3779B97F4A7C15ull);
+
+    void update(const void* data, size_t len);
+
+    template <typename T>
+    void update_pod(const T& v) {
+        update(&v, sizeof(v));
+    }
+
+    uint64_t finish() const;
+
+private:
+    void process_block(const uint8_t block[32]);
+
+    uint64_t v0_{0};
+    uint64_t v1_{0};
+    uint64_t v2_{0};
+    uint64_t v3_{0};
+    uint64_t total_len_{0};
+    uint8_t tail_[32]{};
+    size_t tail_len_{0};
+};
+
+// Deterministic 64-bit hash of a token prefix.
+uint64_t hash_token_prefix(const int32_t* tokens, size_t count);
+
+// Configuration for optional NVMe-backed persistent disk Radix Prefix Cache.
+struct DiskPrefixCacheOptions {
+    static constexpr uint32_t kDefaultMinPersistTokens = 2048u;
+    static constexpr uint64_t kDefaultMinFreeDiskBytes = 4ull << 30;  // always leave >= 4 GiB free
+
+    std::string dir;
+    uint64_t disk_budget_bytes{0};  // 0 = disabled
+    uint64_t min_free_disk_bytes{kDefaultMinFreeDiskBytes};
+    uint32_t min_persist_tokens{kDefaultMinPersistTokens};
+
+    bool enabled() const { return disk_budget_bytes > 0 && !dir.empty(); }
+};
+
+// Runtime model/KV context used to validate disk checkpoints before restore.
+struct DiskPrefixCacheContext {
+    uint64_t model_fingerprint{0};
+    uint32_t kv_mode{0};            // 0 = int8, 1 = int4
+    uint64_t state_bytes{0};        // 0 = accept any (unit tests); non-zero = exact match required
+    uint64_t kv_page_bytes{0};      // 0 = accept any (unit tests); non-zero = exact match required
+    uint64_t dflash_ring_bytes{0};  // exact expected dflash ring byte size when check_dflash_bytes is true
+    bool check_dflash_bytes{true};
+};
+
+// Default persistent prefix cache directory ($XDG_CACHE_HOME/extensa/prefix-cache or ~/.cache/extensa/prefix-cache).
+std::string default_prefix_cache_dir();
+
+// Resolves EXTENSA_PREFIX_CACHE_DIR / EXTENSA_PREFIX_CACHE_DISK_MIB with CLI overrides (non-empty CLI wins).
+// When resolved budget > 0 and dir is empty, populates `out.dir` with default_prefix_cache_dir().
+bool resolve_prefix_cache_options(const std::string& cli_dir,
+                                  const std::string& cli_disk_mib,
+                                  DiskPrefixCacheOptions& out,
+                                  std::string& err);
+
+// Computes a deterministic 64-bit fingerprint for a model checkpoint (+ optional LoRA, DFlash2, dense mode).
+uint64_t compute_model_fingerprint(const std::string& arch,
+                                   const std::string& model_dir,
+                                   const std::string& lora_dir,
+                                   float lora_scale,
+                                   const std::string& dflash_dir,
+                                   bool dense_bf16);
+
+// NVMe-backed atomic disk persistence layer for Radix Prefix Cache checkpoints.
+// - Persists checkpoints >= 2,048 tokens atomically via .tmp.<pid>.<seq> + fdatasync + rename.
+// - Validates header checksum, model fingerprint, kv_mode, token prefix hash, and full payload checksum.
+// - Deletes structurally corrupted/truncated files automatically and cleanly ignores foreign-context files.
+// - Enforces disk budget via LRU eviction and always leaves >= 4 GiB free on the target filesystem.
+class DiskPrefixCache {
+public:
+    using FreeSpaceFn = std::function<bool(const std::string& dir, uint64_t& out_avail_bytes)>;
+
+    DiskPrefixCache() = default;
+
+    bool open(const DiskPrefixCacheOptions& opts,
+              const DiskPrefixCacheContext& ctx,
+              std::string& err,
+              FreeSpaceFn free_space_fn = {});
+
+    void close();
+
+    bool enabled() const { return enabled_; }
+    uint32_t min_persist_tokens() const { return opts_.min_persist_tokens; }
+    uint64_t disk_budget_bytes() const { return opts_.disk_budget_bytes; }
+    uint64_t total_disk_bytes() const { return total_disk_bytes_; }
+    uint64_t min_free_disk_bytes() const { return opts_.min_free_disk_bytes; }
+    const std::string& cache_dir() const { return opts_.dir; }
+
+    // Atomically persist `cp` if enabled and tokens.size() >= min_persist_tokens.
+    // Clean skips (too short, exceeds total budget, already present, or < min_free_disk_bytes) return true
+    // with `*out_saved = false`. Unexpected filesystem/I/O errors return false with `err`.
+    bool save(const PrefixCheckpoint& cp, std::string& err, bool* out_saved = nullptr);
+
+    // If an exact checkpoint for `tokens` is indexed on disk, refresh its LRU / mtime and return true.
+    bool touch_if_present(const std::vector<int32_t>& tokens);
+
+    // Return the token length of the longest matching on-disk checkpoint for `prompt`, or 0 if none.
+    uint32_t find_longest_prefix_len(const std::vector<int32_t>& prompt, bool allow_exact = false) const;
+
+    // Find and load the longest valid matching on-disk checkpoint for `prompt`.
+    // Corrupted files encountered are deleted automatically and skipped so fallback continues cleanly.
+    bool load_longest_prefix(const std::vector<int32_t>& prompt,
+                             bool allow_exact,
+                             std::unique_ptr<PrefixCheckpoint>& out_cp,
+                             std::string& err,
+                             uint64_t* out_file_bytes = nullptr);
+
+    // Directly load and validate a checkpoint file against the active context.
+    bool load_file(const std::string& path,
+                   std::unique_ptr<PrefixCheckpoint>& out_cp,
+                   std::string& err,
+                   bool delete_if_corrupt = true);
+
+    void fill_stats(RadixCacheStats& st) const;
+    uint32_t matching_checkpoint_count() const;
+    uint32_t total_file_count() const { return static_cast<uint32_t>(entries_.size()); }
+    uint64_t saves_count() const { return saves_; }
+    uint64_t hits_count() const { return hits_; }
+    uint64_t evictions_count() const { return evictions_; }
+    uint64_t corrupt_deleted_count() const { return corrupt_deleted_; }
+    uint64_t skipped_low_space_count() const { return skipped_low_space_; }
+
+private:
+    struct DiskEntry {
+        std::string path;
+        uint64_t file_size{0};
+        uint64_t lru_seq{0};
+        int64_t mtime_ns{0};
+        uint64_t token_prefix_hash{0};
+        uint32_t token_count{0};
+        bool matches_ctx{false};
+        std::vector<int32_t> tokens;
+    };
+
+    bool query_free_space(uint64_t& out_avail_bytes) const;
+    bool evict_one_lru(const std::string& exclude_path);
+    void remove_entry_at(size_t idx, bool unlink_file);
+    std::string make_ckpt_path(uint32_t token_count, uint64_t token_hash) const;
+
+    DiskPrefixCacheOptions opts_{};
+    DiskPrefixCacheContext ctx_{};
+    FreeSpaceFn free_space_fn_{};
+    bool enabled_{false};
+    std::vector<DiskEntry> entries_;
+    uint64_t total_disk_bytes_{0};
+    uint64_t lru_seq_{0};
+    uint64_t tmp_seq_{0};
+    uint64_t saves_{0};
+    uint64_t hits_{0};
+    uint64_t evictions_{0};
+    uint64_t corrupt_deleted_{0};
+    uint64_t skipped_low_space_{0};
 };
 
 }  // namespace extensa

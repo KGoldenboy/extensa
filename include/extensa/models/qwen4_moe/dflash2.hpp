@@ -147,6 +147,7 @@ public:
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
     bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
+    uint64_t ring_checkpoint_bytes() const { return loaded_ ? ring_total_bytes_ : 0ull; }
 
     // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 512-token supplement (specials + prompt/history).
     void set_draft_vocab_limit(uint32_t limit);

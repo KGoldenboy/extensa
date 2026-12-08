@@ -3573,6 +3573,475 @@ void test_top3_radix_prefix_cache() {
                 st.logical_kv_pages, st.unique_kv_pages);
 }
 
+void test_phase6_disk_prefix_cache() {
+    using namespace extensa;
+    namespace fs = std::filesystem;
+    std::string err;
+
+    const fs::path root =
+        fs::temp_directory_path() / ("extensa-disk-prefix-cache-test-" + std::to_string(compat::current_pid()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    // 1. CLI / env option resolution (default off, env vars, CLI precedence, XDG default, invalid rejection)
+    {
+        auto save_env = [](const char* name) -> std::pair<bool, std::string> {
+            const char* v = std::getenv(name);
+            return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+        };
+        auto set_env = [](const char* name, const char* val) {
+#ifdef _WIN32
+            _putenv_s(name, val ? val : "");
+#else
+            if (val) {
+                ::setenv(name, val, 1);
+            } else {
+                ::unsetenv(name);
+            }
+#endif
+        };
+        const auto orig_mib = save_env("EXTENSA_PREFIX_CACHE_DISK_MIB");
+        const auto orig_dir = save_env("EXTENSA_PREFIX_CACHE_DIR");
+        const auto orig_xdg = save_env("XDG_CACHE_HOME");
+
+        set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", nullptr);
+        set_env("EXTENSA_PREFIX_CACHE_DIR", nullptr);
+        set_env("XDG_CACHE_HOME", (root / "xdg-cache").string().c_str());
+
+        DiskPrefixCacheOptions opts;
+        EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
+        EXTENSA_ASSERT(!opts.enabled() && opts.disk_budget_bytes == 0);
+        EXTENSA_ASSERT(opts.min_free_disk_bytes == (4ull << 30));
+        EXTENSA_ASSERT(opts.min_persist_tokens == 2048u);
+
+        // Env sets budget -> XDG default directory resolved
+        set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", "2048");
+        EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
+        EXTENSA_ASSERT(opts.enabled() && opts.disk_budget_bytes == (2048ull << 20));
+        EXTENSA_ASSERT(opts.dir.find("extensa") != std::string::npos &&
+                       opts.dir.find("prefix-cache") != std::string::npos);
+
+        // CLI overrides env (including disabling with "0")
+        set_env("EXTENSA_PREFIX_CACHE_DIR", (root / "env-dir").string().c_str());
+        EXTENSA_ASSERT(resolve_prefix_cache_options((root / "cli-dir").string(), "4096", opts, err));
+        EXTENSA_ASSERT(opts.enabled() && opts.disk_budget_bytes == (4096ull << 20) &&
+                       opts.dir == (root / "cli-dir").string());
+
+        EXTENSA_ASSERT(resolve_prefix_cache_options("", "0", opts, err));
+        EXTENSA_ASSERT(!opts.enabled() && opts.disk_budget_bytes == 0);
+
+        // Invalid budget strings rejected
+        EXTENSA_ASSERT(!resolve_prefix_cache_options("", "-10", opts, err) && !err.empty());
+        EXTENSA_ASSERT(!resolve_prefix_cache_options("", "abc", opts, err) && !err.empty());
+
+        // Restore original environment
+        set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", orig_mib.first ? orig_mib.second.c_str() : nullptr);
+        set_env("EXTENSA_PREFIX_CACHE_DIR", orig_dir.first ? orig_dir.second.c_str() : nullptr);
+        set_env("XDG_CACHE_HOME", orig_xdg.first ? orig_xdg.second.c_str() : nullptr);
+    }
+
+    // 2. FastHash64 streaming chunk-invariance + model fingerprint sensitivity
+    {
+        std::vector<uint8_t> buf(513);
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        FastHash64 h_whole;
+        h_whole.update(buf.data(), buf.size());
+        FastHash64 h_chunked;
+        const size_t chunks[] = {1, 7, 31, 32, 33, 64, 13, 100, 232};
+        size_t off = 0;
+        for (size_t c : chunks) {
+            h_chunked.update(buf.data() + off, c);
+            off += c;
+        }
+        EXTENSA_ASSERT(off == buf.size());
+        EXTENSA_ASSERT(h_whole.finish() == h_chunked.finish());
+
+        const fs::path mdir = root / "fake-model";
+        fs::create_directories(mdir);
+        {
+            std::ofstream ofs(mdir / "config.json", std::ios::binary);
+            ofs << R"({"model_type":"qwen4_moe"})";
+        }
+        {
+            std::ofstream ofs(mdir / "model-00001-of-00001.safetensors", std::ios::binary);
+            ofs << "dummy-safetensors-v1";
+        }
+        const uint64_t fp_base = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false);
+        const uint64_t fp_same = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false);
+        const uint64_t fp_bf16 = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", true);
+        const uint64_t fp_lora = compute_model_fingerprint("qwen4_moe", mdir.string(), (root / "lora").string(), 1.0f, "", false);
+        const uint64_t fp_dflash = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, (root / "dflash").string(), false);
+        EXTENSA_ASSERT(fp_base == fp_same);
+        EXTENSA_ASSERT(fp_base != fp_bf16);
+        EXTENSA_ASSERT(fp_base != fp_lora);
+        EXTENSA_ASSERT(fp_base != fp_dflash);
+    }
+
+    auto make_cp = [](const std::vector<int32_t>& toks,
+                      int32_t prev1,
+                      int32_t prev2,
+                      uint8_t state_seed,
+                      uint8_t ring_seed,
+                      uint32_t n_pages,
+                      size_t page_bytes,
+                      uint8_t page_seed) {
+        auto cp = std::make_unique<PrefixCheckpoint>();
+        cp->tokens = toks;
+        cp->pos = static_cast<int32_t>(toks.size());
+        cp->prev_tok1 = prev1;
+        cp->prev_tok2 = prev2;
+        cp->state_bytes.resize(4096);
+        for (size_t i = 0; i < cp->state_bytes.size(); ++i) {
+            cp->state_bytes[i] = static_cast<uint8_t>((state_seed + i * 13u) & 0xFFu);
+        }
+        cp->dflash_ring_bytes.resize(1024);
+        for (size_t i = 0; i < cp->dflash_ring_bytes.size(); ++i) {
+            cp->dflash_ring_bytes[i] = static_cast<uint8_t>((ring_seed + i * 7u) & 0xFFu);
+        }
+        cp->kv_pages = n_pages;
+        cp->kv_page_data.resize(n_pages);
+        for (uint32_t p = 0; p < n_pages; ++p) {
+            auto pg = std::make_shared<std::vector<uint8_t>>(page_bytes);
+            for (size_t i = 0; i < page_bytes; ++i) {
+                (*pg)[i] = static_cast<uint8_t>((page_seed + p * 37u + i * 3u) & 0xFFu);
+            }
+            cp->kv_page_data[p] = std::move(pg);
+        }
+        return cp;
+    };
+
+    const auto abundant_space = [](const std::string&, uint64_t& avail) {
+        avail = 64ull << 30;  // 64 GiB simulated free space
+        return true;
+    };
+
+    // 3. Round-trip save/restore across simulated --idle-sleep / restart + min-token threshold + mismatch/corruption rejection
+    {
+        const fs::path cdir = root / "cache-roundtrip";
+        DiskPrefixCacheOptions opts;
+        opts.dir = cdir.string();
+        opts.disk_budget_bytes = 32ull << 20;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0x1122334455667788ull;
+        ctx.kv_mode = 0u;  // int8
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = 8192u;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+
+        std::vector<int32_t> short_toks(1024);
+        std::iota(short_toks.begin(), short_toks.end(), 1);
+        std::vector<int32_t> sys_toks(2048);
+        std::iota(sys_toks.begin(), sys_toks.end(), 100);
+        std::vector<int32_t> turn_toks = sys_toks;
+        for (int i = 0; i < 1024; ++i) turn_toks.push_back(50000 + i);
+
+        auto cp_short = make_cp(short_toks, 1023, 1022, 0x10, 0x20, 1, 8192, 0x30);
+        auto cp_sys = make_cp(sys_toks, 2147, 2146, 0x41, 0x51, 2, 8192, 0x61);
+        auto cp_turn = make_cp(turn_toks, 51023, 51022, 0x72, 0x82, 3, 8192, 0x92);
+
+        {
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+            // Below 2,048-token threshold -> NOT persisted
+            bool saved = true;
+            EXTENSA_ASSERT_MSG(dc.save(*cp_short, err, &saved), err.c_str());
+            EXTENSA_ASSERT(!saved && dc.saves_count() == 0 && dc.total_file_count() == 0);
+
+            // >= 2,048 tokens -> persisted atomically
+            EXTENSA_ASSERT_MSG(dc.save(*cp_sys, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && dc.saves_count() == 1);
+            EXTENSA_ASSERT_MSG(dc.save(*cp_turn, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && dc.saves_count() == 2);
+
+            // Re-saving exact same checkpoint touches LRU without redundant NVMe write
+            EXTENSA_ASSERT_MSG(dc.save(*cp_sys, err, &saved), err.c_str());
+            EXTENSA_ASSERT(!saved && dc.saves_count() == 2);
+
+            // Verify zero leftover .tmp files
+            size_t ecpk_count = 0, tmp_count = 0;
+            for (const auto& ent : fs::directory_iterator(cdir)) {
+                const std::string nm = ent.path().filename().string();
+                if (nm.find(".tmp.") != std::string::npos) ++tmp_count;
+                if (nm.size() > 5 && nm.compare(nm.size() - 5, 5, ".ecpk") == 0) ++ecpk_count;
+            }
+            EXTENSA_ASSERT(ecpk_count == 2 && tmp_count == 0);
+        }
+
+        // Simulate --idle-sleep wake / server restart: open a brand-new DiskPrefixCache on the same dir
+        {
+            DiskPrefixCache dc2;
+            EXTENSA_ASSERT_MSG(dc2.open(opts, ctx, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(dc2.matching_checkpoint_count() == 2u);
+
+            // Continuation of 3,072-token turn -> restores 3,072-token checkpoint bit-exact
+            std::vector<int32_t> q_turn = turn_toks;
+            q_turn.push_back(999999);
+            std::unique_ptr<PrefixCheckpoint> restored;
+            EXTENSA_ASSERT(dc2.load_longest_prefix(q_turn, /*allow_exact=*/false, restored, err));
+            EXTENSA_ASSERT(restored != nullptr);
+            EXTENSA_ASSERT(restored->tokens == cp_turn->tokens);
+            EXTENSA_ASSERT(restored->pos == cp_turn->pos);
+            EXTENSA_ASSERT(restored->prev_tok1 == cp_turn->prev_tok1);
+            EXTENSA_ASSERT(restored->prev_tok2 == cp_turn->prev_tok2);
+            EXTENSA_ASSERT(restored->state_bytes == cp_turn->state_bytes);
+            EXTENSA_ASSERT(restored->dflash_ring_bytes == cp_turn->dflash_ring_bytes);
+            EXTENSA_ASSERT(restored->kv_pages == cp_turn->kv_pages);
+            for (uint32_t p = 0; p < cp_turn->kv_pages; ++p) {
+                EXTENSA_ASSERT(*restored->kv_page_data[p] == *cp_turn->kv_page_data[p]);
+            }
+
+            // Diverging after system prompt -> restores 2,048-token checkpoint bit-exact
+            std::vector<int32_t> q_sys = sys_toks;
+            q_sys.push_back(888888);
+            EXTENSA_ASSERT(dc2.load_longest_prefix(q_sys, /*allow_exact=*/false, restored, err));
+            EXTENSA_ASSERT(restored && restored->tokens == cp_sys->tokens &&
+                           restored->state_bytes == cp_sys->state_bytes);
+
+            // Exact match respects allow_exact flag
+            EXTENSA_ASSERT(dc2.find_longest_prefix_len(sys_toks, /*allow_exact=*/false) == 0u);
+            EXTENSA_ASSERT(dc2.find_longest_prefix_len(sys_toks, /*allow_exact=*/true) == 2048u);
+        }
+
+        // Context mismatch rejection (model fingerprint, kv_mode, dflash_ring_bytes) — cleanly ignored, files preserved!
+        {
+            DiskPrefixCacheContext wrong_fp = ctx;
+            wrong_fp.model_fingerprint ^= 1ull;
+            DiskPrefixCache dc_fp;
+            EXTENSA_ASSERT_MSG(dc_fp.open(opts, wrong_fp, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(dc_fp.matching_checkpoint_count() == 0u && dc_fp.total_file_count() == 2u);
+            EXTENSA_ASSERT(dc_fp.corrupt_deleted_count() == 0u);
+            std::vector<int32_t> q_sys = sys_toks;
+            q_sys.push_back(777);
+            std::unique_ptr<PrefixCheckpoint> restored;
+            EXTENSA_ASSERT(!dc_fp.load_longest_prefix(q_sys, false, restored, err));
+
+            DiskPrefixCacheContext wrong_kv = ctx;
+            wrong_kv.kv_mode = 1u;  // int4 vs int8
+            DiskPrefixCache dc_kv;
+            EXTENSA_ASSERT_MSG(dc_kv.open(opts, wrong_kv, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(dc_kv.matching_checkpoint_count() == 0u && dc_kv.total_file_count() == 2u);
+            EXTENSA_ASSERT(!dc_kv.load_longest_prefix(q_sys, false, restored, err));
+
+            DiskPrefixCacheContext wrong_df = ctx;
+            wrong_df.dflash_ring_bytes = 0u;
+            DiskPrefixCache dc_df;
+            EXTENSA_ASSERT_MSG(dc_df.open(opts, wrong_df, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(dc_df.matching_checkpoint_count() == 0u && dc_df.total_file_count() == 2u);
+        }
+
+        // Corrupt payload byte in 3,072-token file -> rejected, deleted, AND falls back to intact 2,048-token file!
+        {
+            fs::path turn_file;
+            for (const auto& ent : fs::directory_iterator(cdir)) {
+                if (ent.path().filename().string().find("-n3072-") != std::string::npos) {
+                    turn_file = ent.path();
+                    break;
+                }
+            }
+            EXTENSA_ASSERT(!turn_file.empty());
+            {
+                std::fstream fs_io(turn_file, std::ios::binary | std::ios::in | std::ios::out);
+                EXTENSA_ASSERT(fs_io.is_open());
+                fs_io.seekg(-16, std::ios::end);
+                char b = 0;
+                fs_io.read(&b, 1);
+                b ^= 0x5A;
+                fs_io.seekp(-16, std::ios::end);
+                fs_io.write(&b, 1);
+            }
+
+            // Also drop a corrupted/truncated .ecpk and a stale .tmp file from a dead PID
+            {
+                std::ofstream bad(cdir / "bad-truncated.ecpk", std::ios::binary);
+                bad << "not-a-valid-checkpoint";
+                std::ofstream stale(cdir / "ckpt-dead.ecpk.tmp.99999999.1", std::ios::binary);
+                stale << "partial";
+            }
+
+            DiskPrefixCache dc3;
+            EXTENSA_ASSERT_MSG(dc3.open(opts, ctx, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(dc3.corrupt_deleted_count() == 1u);  // bad-truncated.ecpk deleted on open
+            EXTENSA_ASSERT(!fs::exists(cdir / "bad-truncated.ecpk"));
+            EXTENSA_ASSERT(!fs::exists(cdir / "ckpt-dead.ecpk.tmp.99999999.1"));
+
+            // Query 3,072 continuation -> detects corrupted 3,072 payload, deletes it, falls back to intact 2,048!
+            std::vector<int32_t> q_turn = turn_toks;
+            q_turn.push_back(424242);
+            std::unique_ptr<PrefixCheckpoint> restored;
+            EXTENSA_ASSERT(dc3.load_longest_prefix(q_turn, false, restored, err));
+            EXTENSA_ASSERT(restored != nullptr && restored->tokens == cp_sys->tokens);
+            EXTENSA_ASSERT(!fs::exists(turn_file));
+            EXTENSA_ASSERT(dc3.corrupt_deleted_count() == 2u);
+
+            // Corrupt a token byte in the remaining 2,048 file -> open() detects token hash mismatch and deletes it
+            fs::path sys_file;
+            for (const auto& ent : fs::directory_iterator(cdir)) {
+                if (ent.path().filename().string().find("-n2048-") != std::string::npos) {
+                    sys_file = ent.path();
+                    break;
+                }
+            }
+            EXTENSA_ASSERT(!sys_file.empty());
+            {
+                std::fstream fs_io(sys_file, std::ios::binary | std::ios::in | std::ios::out);
+                fs_io.seekg(128 + 16, std::ios::beg);  // inside tokens payload
+                char b = 0;
+                fs_io.read(&b, 1);
+                b ^= 0xFF;
+                fs_io.seekp(128 + 16, std::ios::beg);
+                fs_io.write(&b, 1);
+            }
+            DiskPrefixCache dc4;
+            EXTENSA_ASSERT_MSG(dc4.open(opts, ctx, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(dc4.corrupt_deleted_count() == 1u);
+            EXTENSA_ASSERT(dc4.total_file_count() == 0u && !fs::exists(sys_file));
+        }
+    }
+
+    // 4. LRU eviction under disk budget (refreshes LRU on hit so cold entry is evicted first)
+    {
+        const fs::path lru_dir = root / "cache-lru";
+        // Each 2048-token checkpoint = 128 + 8192 + 4096 + 1024 + 2*8192 = 29,824 bytes.
+        // Budget of 64 KiB fits 2 checkpoints (59,648 B), NOT 3 (89,472 B)!
+        DiskPrefixCacheOptions opts;
+        opts.dir = lru_dir.string();
+        opts.disk_budget_bytes = 64ull << 10;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0xAABBCCDDEEFF0011ull;
+        ctx.kv_mode = 1u;  // int4
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = 8192u;
+        ctx.dflash_ring_bytes = 1024u;
+
+        auto make_branch = [&](int32_t base_id) {
+            std::vector<int32_t> t(2048);
+            std::iota(t.begin(), t.end(), base_id);
+            return make_cp(t, base_id + 2047, base_id + 2046, static_cast<uint8_t>(base_id & 0xFF), 0x11, 2, 8192, 0x22);
+        };
+        auto cpA = make_branch(10000);
+        auto cpB = make_branch(20000);
+        auto cpC = make_branch(30000);
+        auto cpD = make_branch(40000);
+
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+        bool saved = false;
+        EXTENSA_ASSERT_MSG(dc.save(*cpA, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && dc.total_file_count() == 1u && dc.evictions_count() == 0u);
+
+        EXTENSA_ASSERT_MSG(dc.save(*cpB, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && dc.total_file_count() == 2u && dc.evictions_count() == 0u);
+
+        // Save C -> evicts A (oldest); B and C remain
+        EXTENSA_ASSERT_MSG(dc.save(*cpC, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && dc.total_file_count() == 2u && dc.evictions_count() == 1u);
+        EXTENSA_ASSERT(dc.total_disk_bytes() <= opts.disk_budget_bytes);
+
+        std::vector<int32_t> qA = cpA->tokens;
+        qA.push_back(1);
+        std::vector<int32_t> qB = cpB->tokens;
+        qB.push_back(1);
+        std::vector<int32_t> qC = cpC->tokens;
+        qC.push_back(1);
+        std::vector<int32_t> qD = cpD->tokens;
+        qD.push_back(1);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(qA) == 0u);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(qB) == 2048u);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(qC) == 2048u);
+
+        // Touch/load B so B becomes newer than C, then save D -> C must be evicted, B & D kept!
+        std::unique_ptr<PrefixCheckpoint> hitB;
+        EXTENSA_ASSERT(dc.load_longest_prefix(qB, false, hitB, err));
+        EXTENSA_ASSERT(hitB && hitB->tokens == cpB->tokens);
+
+        EXTENSA_ASSERT_MSG(dc.save(*cpD, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && dc.total_file_count() == 2u && dc.evictions_count() == 2u);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(qC) == 0u);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(qB) == 2048u);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(qD) == 2048u);
+        EXTENSA_ASSERT(dc.total_disk_bytes() <= opts.disk_budget_bytes);
+    }
+
+    // 5. Free disk-space guard (always leaves >= 4 GiB free on target filesystem)
+    {
+        const fs::path guard_dir = root / "cache-space-guard";
+        DiskPrefixCacheOptions opts;
+        opts.dir = guard_dir.string();
+        opts.disk_budget_bytes = 16ull << 20;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0x5566778899AABBCCull;
+        ctx.kv_mode = 0u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = 8192u;
+        ctx.dflash_ring_bytes = 1024u;
+
+        std::vector<int32_t> t1(2048), t2(2048);
+        std::iota(t1.begin(), t1.end(), 1000);
+        std::iota(t2.begin(), t2.end(), 5000);
+        auto cp1 = make_cp(t1, 3047, 3046, 0x01, 0x02, 2, 8192, 0x03);
+        auto cp2 = make_cp(t2, 7047, 7046, 0x04, 0x05, 2, 8192, 0x06);
+
+        // Case A: Disk reports 4 GiB + 8 KiB free (less than 4 GiB + ~29.8 KiB needed) -> save refused cleanly!
+        {
+            DiskPrefixCache dc;
+            auto tight_fs = [](const std::string&, uint64_t& avail) {
+                avail = (4ull << 30) + 8192ull;
+                return true;
+            };
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, tight_fs), err.c_str());
+            bool saved = true;
+            EXTENSA_ASSERT_MSG(dc.save(*cp1, err, &saved), err.c_str());
+            EXTENSA_ASSERT(!saved && dc.saves_count() == 0u && dc.skipped_low_space_count() == 1u);
+            EXTENSA_ASSERT(dc.total_file_count() == 0u);
+        }
+
+        // Case B: Simulated filesystem capacity where writing cp2 requires evicting cp1 to keep >= 4 GiB free
+        {
+            const uint64_t ckpt_bytes = 29824ull;
+            // Free space when directory is empty = 4 GiB + ckpt_bytes + 4096 -> fits 1 checkpoint while leaving >= 4 GiB,
+            // but adding a 2nd without evicting would drop free space below 4 GiB!
+            const uint64_t base_empty_free = (4ull << 30) + ckpt_bytes + 4096ull;
+            auto dynamic_fs = [&](const std::string& d, uint64_t& avail) {
+                uint64_t used = 0;
+                std::error_code ec;
+                for (const auto& ent : fs::directory_iterator(d, ec)) {
+                    if (ent.is_regular_file(ec)) used += ent.file_size(ec);
+                }
+                avail = (base_empty_free > used) ? (base_empty_free - used) : 0ull;
+                return true;
+            };
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, dynamic_fs), err.c_str());
+            bool saved = false;
+            EXTENSA_ASSERT_MSG(dc.save(*cp1, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && dc.total_file_count() == 1u && dc.evictions_count() == 0u);
+
+            // Saving cp2 must evict cp1 to stay >= 4 GiB free, then succeed!
+            EXTENSA_ASSERT_MSG(dc.save(*cp2, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && dc.total_file_count() == 1u && dc.evictions_count() == 1u);
+            EXTENSA_ASSERT(dc.skipped_low_space_count() == 0u);
+            uint64_t final_avail = 0;
+            EXTENSA_ASSERT(dynamic_fs(guard_dir.string(), final_avail));
+            EXTENSA_ASSERT(final_avail >= (4ull << 30));
+        }
+    }
+
+    fs::remove_all(root);
+    std::printf("[PASS] phase6_disk_prefix_cache (round-trip, mismatch/corrupt reject, LRU evict, 4 GiB guard OK)\n");
+}
+
 void test_top3_json_schema_grammar() {
     using namespace extensa;
     using namespace extensa::server;
@@ -7813,6 +8282,7 @@ int main() {
     test_expert_store_file_backed_arena();
     test_stage1_fixes();
     test_top3_radix_prefix_cache();
+    test_phase6_disk_prefix_cache();
     test_top3_json_schema_grammar();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_stage2_stochastic_gpu_and_block_verify();

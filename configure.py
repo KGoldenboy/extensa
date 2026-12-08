@@ -13,6 +13,7 @@ CORE_CXX = [
     "src/core/safetensors.cpp",
     "src/core/expert_store.cpp",
     "src/core/io_uring_store.cpp",
+    "src/core/radix_prefix_cache.cpp",
     "src/ops/cpu_nvfp4.cpp",
     "src/ops/vk_igpu_nvfp4.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",

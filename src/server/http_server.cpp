@@ -1701,7 +1701,7 @@ void handle_anthropic_messages(socket_t fd,
 std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg) {
     const ServeEngine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
     const bool awake = (eng != nullptr && eng->valid());
-    char buf[2048];
+    char buf[3072];
     if (!awake) {
         std::snprintf(buf, sizeof(buf),
                       "{\"status\":\"sleeping\",\"model\":\"%s\",\"max_ctx\":%u,\"requests_total\":%llu}",
@@ -1719,6 +1719,8 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
     const double uniq_mib = static_cast<double>(rc.unique_ram_bytes) / (1024.0 * 1024.0);
     const double logi_mib = static_cast<double>(rc.logical_ram_bytes) / (1024.0 * 1024.0);
     const double saved_mib = std::max(0.0, logi_mib - uniq_mib);
+    const double disk_mib = static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0);
+    const double disk_budget_mib = static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0);
 
     std::snprintf(
         buf, sizeof(buf),
@@ -1730,7 +1732,10 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
         "\"avg_tokens_per_round\":%.3f,\"branch_b_wins\":%llu,\"grammar_forced_tokens\":%llu},"
         "\"radix_prefix_cache\":{\"nodes\":%u,\"checkpoints\":%u,\"unique_kv_pages\":%u,"
         "\"logical_kv_pages\":%u,\"unique_ram_mib\":%.2f,\"logical_ram_mib\":%.2f,"
-        "\"dedup_saved_mib\":%.2f,\"hits\":%llu,\"misses\":%llu,\"tokens_saved\":%llu,\"evictions\":%llu}}",
+        "\"dedup_saved_mib\":%.2f,\"hits\":%llu,\"misses\":%llu,\"tokens_saved\":%llu,\"evictions\":%llu,"
+        "\"disk_enabled\":%s,\"disk_checkpoints\":%u,\"disk_mib\":%.2f,\"disk_budget_mib\":%.2f,"
+        "\"disk_saves\":%llu,\"disk_hits\":%llu,\"disk_evictions\":%llu,"
+        "\"disk_corrupt_deleted\":%llu,\"disk_skipped_low_space\":%llu}}",
         json_escape(cfg.model_id).c_str(), cfg.max_ctx, eng->current_pos(),
         eng->active_expert_slots(),
         static_cast<unsigned long long>(g_req_seq.load(std::memory_order_relaxed)),
@@ -1750,7 +1755,14 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
         static_cast<unsigned long long>(rc.hits),
         static_cast<unsigned long long>(rc.misses),
         static_cast<unsigned long long>(rc.cached_tokens_total),
-        static_cast<unsigned long long>(rc.evictions));
+        static_cast<unsigned long long>(rc.evictions),
+        rc.disk_enabled ? "true" : "false",
+        rc.disk_checkpoints, disk_mib, disk_budget_mib,
+        static_cast<unsigned long long>(rc.disk_saves),
+        static_cast<unsigned long long>(rc.disk_hits),
+        static_cast<unsigned long long>(rc.disk_evictions),
+        static_cast<unsigned long long>(rc.disk_corrupt_deleted),
+        static_cast<unsigned long long>(rc.disk_skipped_low_space));
     return std::string(buf);
 }
 

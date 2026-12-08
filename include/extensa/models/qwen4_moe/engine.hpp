@@ -188,6 +188,12 @@ public:
     bool save_checkpoint(std::string& err);
     bool restore_checkpoint(std::string& err);
 
+    // Optional NVMe-backed disk persistence for Radix Prefix Cache checkpoints (>= 2,048 tokens).
+    bool configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts,
+                                     uint64_t model_fingerprint,
+                                     std::string& err);
+    bool disk_prefix_cache_enabled() const { return disk_cache_.enabled(); }
+
     // Sample next token from the current logits buffer (optionally constrained by JSON Schema grammar or tool_choice).
     bool sample_next(const SamplingParams& params,
                      const std::vector<int32_t>& recent_tokens,
@@ -218,7 +224,11 @@ public:
     uint32_t active_expert_slots() const { return active_expert_slots_; }
     uint32_t ple_cache_entries() const { return ple_cache_layout_.entries; }
     uint32_t ple_cache_mb() const { return ple_cache_layout_.cache_mb; }
-    RadixCacheStats radix_cache_stats() const { return radix_cache_.stats(); }
+    RadixCacheStats radix_cache_stats() const {
+        RadixCacheStats st = radix_cache_.stats();
+        disk_cache_.fill_stats(st);
+        return st;
+    }
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     void set_profile(bool enabled) { profile_ = enabled; }
@@ -330,9 +340,15 @@ private:
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
+    bool try_restore_disk_prefix(const std::vector<int32_t>& prompt,
+                                 bool allow_exact,
+                                 uint32_t min_len_exclusive,
+                                 uint32_t& out_restored_tokens,
+                                 std::string& err);
     static constexpr uint32_t kMaxCheckpoints = 64;
     static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
     RadixPrefixCache radix_cache_;
+    DiskPrefixCache disk_cache_;
 
     void* stream_{nullptr};
     void* copy_stream_{nullptr};

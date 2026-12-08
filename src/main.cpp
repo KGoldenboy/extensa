@@ -1,6 +1,7 @@
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
 #include "extensa/server/engine_iface.hpp"
@@ -101,17 +102,22 @@ void print_usage() {
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off]\n"
         "                      [--ctx N] [--kv-mode int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
-        "                      [--json-object | --json-schema PATH]\n"
+        "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode int8|int4] [--ple-cache-mb N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
+        "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "\n"
         "  qwen4_moe load-test, generate, dump-logits and serve also take [--expert-store ram|mmap] [--expert-store-path PATH]\n"
         "  (or EXTENSA_EXPERT_STORE / EXTENSA_EXPERT_STORE_PATH; Linux only). mmap is an opt-in fallback for hosts with less\n"
         "  RAM than the 16.9 GiB expert arena: experts are packed once into <model_dir>/.extensa-expert-store.bin (deletable)\n"
-        "  and paged from disk instead of swap.\n",
+        "  and paged from disk instead of swap.\n"
+        "  qwen4_moe serve/generate also take [--prefix-cache-disk-mib N] [--prefix-cache-dir PATH]\n"
+        "  (or EXTENSA_PREFIX_CACHE_DISK_MIB / EXTENSA_PREFIX_CACHE_DIR; default 0 = off, dir defaults to\n"
+        "  $XDG_CACHE_HOME/extensa/prefix-cache) to persist >= 2,048-token Radix Prefix Cache checkpoints across\n"
+        "  --idle-sleep and restarts (LRU eviction, always leaving >= 4 GiB free disk space).\n",
         mods.c_str());
 }
 
@@ -334,7 +340,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        uint32_t ple_cache_mb,
                        bool json_object_mode,
                        const std::string& json_schema_file,
-                       const extensa::ExpertStoreOptions& expert_store) {
+                       const extensa::ExpertStoreOptions& expert_store,
+                       const extensa::DiskPrefixCacheOptions& prefix_cache_opts) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -420,6 +427,16 @@ int cmd_generate_qwen4(const std::string& model_dir,
         return 1;
     }
     eng.set_spec_window(spec_window);
+    if (prefix_cache_opts.enabled()) {
+        const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
+        const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
+        const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                            dflash_dir, dense_bf16);
+        std::string derr;
+        if (!eng.configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
+            std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
+        }
+    }
     const std::string warm_path = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
     uint32_t warm_loaded = 0;
     const auto t_warm0 = std::chrono::steady_clock::now();
@@ -438,14 +455,19 @@ int cmd_generate_qwen4(const std::string& model_dir,
     eng.set_profile(profile);
     const auto t_pf0 = std::chrono::steady_clock::now();
     size_t prefill_tok_count = prompt_ids.size();
+    uint32_t prefill_cached_toks = 0;
     if (!images.empty()) {
         std::vector<int32_t> expanded_ids;
-        uint32_t cached_toks = 0;
-        if (!eng.prefill_multimodal_cached(prompt_ids, images, expanded_ids, cached_toks, err)) {
+        if (!eng.prefill_multimodal_cached(prompt_ids, images, expanded_ids, prefill_cached_toks, err)) {
             std::fprintf(stderr, "multimodal prefill error: %s\n", err.c_str());
             return 1;
         }
         prefill_tok_count = expanded_ids.size();
+    } else if (eng.disk_prefix_cache_enabled()) {
+        if (!eng.prefill_cached(prompt_ids, prefill_cached_toks, err)) {
+            std::fprintf(stderr, "prefill error: %s\n", err.c_str());
+            return 1;
+        }
     } else {
         if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
             std::fprintf(stderr, "prefill error: %s\n", err.c_str());
@@ -454,10 +476,14 @@ int cmd_generate_qwen4(const std::string& model_dir,
     }
     const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
     const auto pf_stats = eng.stats();
-    std::fprintf(stderr, "[extensa] prefill: %zu tok in %.2fs (%.1f tok/s, cache hit %.1f%%)\n",
+    std::fprintf(stderr, "[extensa] prefill: %zu tok in %.2fs (%.1f tok/s, cache hit %.1f%%",
                  prefill_tok_count, pf_sec, prefill_tok_count / std::max(pf_sec, 1e-6),
                  100.0 * pf_stats.expert_cache_hits /
                      std::max<uint64_t>(1, pf_stats.expert_cache_hits + pf_stats.expert_cache_misses));
+    if (prefill_cached_toks > 0) {
+        std::fprintf(stderr, ", prefix_cached=%u", prefill_cached_toks);
+    }
+    std::fprintf(stderr, ")\n");
 
     eng.reset_stats();
     eng.set_profile(profile);
@@ -696,7 +722,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     bool direct_ple,
                     uint64_t vram_headroom_mib,
                     uint32_t ple_cache_mb,
-                    const extensa::ExpertStoreOptions& expert_store) {
+                    const extensa::ExpertStoreOptions& expert_store,
+                    const extensa::DiskPrefixCacheOptions& prefix_cache_opts) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -719,6 +746,13 @@ int cmd_serve_qwen4(const std::string& model_dir,
     std::unique_ptr<Qwen4Weights> weights;
     std::unique_ptr<Qwen4Engine> engine;
     server::ServeEngine facade;
+
+    const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
+    const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
+    const uint64_t model_fp = prefix_cache_opts.enabled()
+                                  ? compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                              dflash_dir, dense_bf16)
+                                  : 0ull;
 
     auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
         if (engine) return &facade;
@@ -752,6 +786,12 @@ int cmd_serve_qwen4(const std::string& model_dir,
             return nullptr;
         }
         eng->set_spec_window(spec_window);
+        if (prefix_cache_opts.enabled()) {
+            std::string derr;
+            if (!eng->configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
+                std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
+            }
+        }
         const std::string warm_path = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
         uint32_t warm_loaded = 0;
         const auto t_warm0 = std::chrono::steady_clock::now();
@@ -762,6 +802,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
                      w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Qwen4A3BShape::kTotalExperts,
                      warm_loaded, warm_sec, eng->q4_kv() ? "INT4" : "INT8", w->lora_loaded ? " [LoRA ON]" : "",
                      eng->has_drafter() ? " [DFlash2 ON]" : "");
+        if (eng->disk_prefix_cache_enabled()) {
+            const auto rc = eng->radix_cache_stats();
+            std::fprintf(stderr, "[extensa] disk prefix-cache: %u checkpoints (%.1f / %.0f MiB) in %s\n",
+                         rc.disk_checkpoints,
+                         static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0),
+                         prefix_cache_opts.dir.c_str());
+        }
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
@@ -794,12 +842,23 @@ int cmd_serve_qwen4(const std::string& model_dir,
     };
 
     const std::string warm_path_save = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
-    auto sleep_now = [&]() {
-        if (!engine && !weights && !drafter) return;
-        if (engine && !warm_path_save.empty()) {
+    auto flush_before_teardown = [&]() {
+        if (!engine) return;
+        if (engine->disk_prefix_cache_enabled() &&
+            engine->current_pos() >= static_cast<int32_t>(prefix_cache_opts.min_persist_tokens)) {
+            std::string cerr;
+            if (!engine->save_checkpoint(cerr)) {
+                std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", cerr.c_str());
+            }
+        }
+        if (!warm_path_save.empty()) {
             std::string serr;
             (void) engine->save_warm_profile(warm_path_save, serr);
         }
+    };
+    auto sleep_now = [&]() {
+        if (!engine && !weights && !drafter) return;
+        flush_before_teardown();
         std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
         facade = server::ServeEngine{};
         engine.reset();
@@ -836,10 +895,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     if (rc != 0 && !err.empty()) {
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
-    if (engine && !warm_path_save.empty()) {
-        std::string serr;
-        (void) engine->save_warm_profile(warm_path_save, serr);
-    }
+    flush_before_teardown();
     facade = server::ServeEngine{};
     engine.reset();
     drafter.reset();
@@ -1302,6 +1358,8 @@ int main(int argc, char** argv) {
     uint32_t ple_cache_mb = 0;
     std::string expert_store_mode;
     std::string expert_store_path;
+    std::string prefix_cache_dir;
+    std::string prefix_cache_disk_mib;
     bool headroom_set = false;
 
     for (int i = 3; i < argc; ++i) {
@@ -1367,6 +1425,10 @@ int main(int argc, char** argv) {
             expert_store_mode = argv[++i];
         } else if (a == "--expert-store-path" && i + 1 < argc) {
             expert_store_path = argv[++i];
+        } else if (a == "--prefix-cache-dir" && i + 1 < argc) {
+            prefix_cache_dir = argv[++i];
+        } else if (a == "--prefix-cache-disk-mib" && i + 1 < argc) {
+            prefix_cache_disk_mib = argv[++i];
         } else if (a == "--kv-mode" && i + 1 < argc) {
             const std::string mode = argv[++i];
             if (mode == "int8") {
@@ -1449,6 +1511,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    extensa::DiskPrefixCacheOptions prefix_cache_opts;
+    {
+        std::string perr;
+        if (!extensa::resolve_prefix_cache_options(prefix_cache_dir, prefix_cache_disk_mib, prefix_cache_opts, perr)) {
+            std::fprintf(stderr, "%s\n", perr.c_str());
+            return 2;
+        }
+    }
 
     if (cmd == "tokenize") {
         if (prompt.empty()) {
@@ -1477,7 +1547,7 @@ int main(int argc, char** argv) {
             return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, prompt,
                                       pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, max_tokens, temperature, top_p,
                                       top_k, rep_penalty, seed, direct_ple, raw_prompt, profile, vram_headroom_mib,
-                                      ple_cache_mb, json_object_mode, json_schema_file, expert_store);
+                                      ple_cache_mb, json_object_mode, json_schema_file, expert_store, prefix_cache_opts);
         }
         if (cmd == "dump-logits") {
             if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
@@ -1491,7 +1561,7 @@ int main(int argc, char** argv) {
             const float serve_temp = temp_set ? temperature : 0.7f;
             return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, host, port,
                                    eff_name, api_key_file, idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens,
-                                   q4_kv, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store);
+                                   q4_kv, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store, prefix_cache_opts);
         }
 #else
         std::fprintf(stderr,
@@ -1511,6 +1581,10 @@ int main(int argc, char** argv) {
         }
         if (cmd != "inspect" && expert_store.mode == extensa::ExpertStoreMode::Mmap) {
             std::fprintf(stderr, "error: --expert-store mmap is only implemented for qwen4_moe checkpoints\n");
+            return 2;
+        }
+        if (cmd != "inspect" && prefix_cache_opts.enabled()) {
+            std::fprintf(stderr, "error: --prefix-cache-disk-mib is only implemented for qwen4_moe checkpoints\n");
             return 2;
         }
 #ifdef EXTENSA_MODEL_INKLING2_MINI

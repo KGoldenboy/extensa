@@ -121,6 +121,7 @@ void Qwen4Engine::release() {
     vram_kv_pages_ = 0;
     active_expert_slots_ = 0;
     radix_cache_.clear();
+    disk_cache_.close();
     runtime_vram_.release();
     vk_igpu_.release();
     w_ = nullptr;
@@ -927,9 +928,24 @@ bool Qwen4Engine::reset(std::string& err) {
     return cuda_stream_sync(stream_, err);
 }
 
+bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts,
+                                              uint64_t model_fingerprint,
+                                              std::string& err) {
+    disk_cache_.close();
+    if (!opts.enabled()) return true;
+    DiskPrefixCacheContext ctx;
+    ctx.model_fingerprint = model_fingerprint;
+    ctx.kv_mode = q4_kv_ ? 1u : 0u;
+    ctx.state_bytes = state_zero_bytes_;
+    ctx.kv_page_bytes = kv_page_bytes();
+    ctx.dflash_ring_bytes = drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull;
+    ctx.check_dflash_bytes = true;
+    return disk_cache_.open(opts, ctx, err);
+}
+
 bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     using KV = kernels::QsaKvView;
-    if (history_tokens_.empty() || pos_ <= 0) return true;
+    if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
     if (!sync_commit_stream(err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
 
@@ -939,6 +955,14 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
         existing->last_used_seq = radix_cache_.next_lru();
+        if (disk_cache_.enabled() && existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
+            if (!disk_cache_.touch_if_present(existing->tokens)) {
+                std::string derr;
+                if (!disk_cache_.save(*existing, derr)) {
+                    std::fprintf(stderr, "[extensa] prefix-cache disk save warning: %s\n", derr.c_str());
+                }
+            }
+        }
         return true;
     }
 
@@ -1008,6 +1032,73 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored);
+    if (stored && disk_cache_.enabled() && stored->tokens.size() >= disk_cache_.min_persist_tokens()) {
+        std::string derr;
+        if (!disk_cache_.save(*stored, derr)) {
+            std::fprintf(stderr, "[extensa] prefix-cache disk save warning: %s\n", derr.c_str());
+        }
+    }
+    return true;
+}
+
+bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
+                                          bool allow_exact,
+                                          uint32_t min_len_exclusive,
+                                          uint32_t& out_restored_tokens,
+                                          std::string& err) {
+    using KV = kernels::QsaKvView;
+    out_restored_tokens = 0u;
+    if (!disk_cache_.enabled() || prompt.empty()) return false;
+    if (disk_cache_.find_longest_prefix_len(prompt, allow_exact) <= min_len_exclusive) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unique_ptr<PrefixCheckpoint> disk_cp;
+    std::string derr;
+    uint64_t file_bytes = 0;
+    if (!disk_cache_.load_longest_prefix(prompt, allow_exact, disk_cp, derr, &file_bytes) || !disk_cp) {
+        return false;
+    }
+    if (disk_cp->tokens.size() <= min_len_exclusive) return false;
+
+    // Deduplicate completed 1,024-token KV pages against any RAM ancestor before inserting into Radix Tree.
+    PrefixCheckpoint* parent_cp = radix_cache_.find_longest_prefix(disk_cp->tokens, /*allow_exact=*/false);
+    uint32_t shared_full_pages = 0u;
+    if (parent_cp && parent_cp->pos > 0) {
+        shared_full_pages = std::min<uint32_t>(
+            disk_cp->kv_pages,
+            std::min<uint32_t>(static_cast<uint32_t>(parent_cp->pos) / KV::kPageTokens,
+                               static_cast<uint32_t>(parent_cp->kv_page_data.size())));
+    }
+    for (uint32_t p = 0; p < shared_full_pages; ++p) {
+        disk_cp->kv_page_data[p] = parent_cp->kv_page_data[p];
+    }
+
+    const uint64_t new_bytes =
+        state_zero_bytes_ + static_cast<uint64_t>(disk_cp->kv_pages - shared_full_pages) * kv_page_bytes();
+    const HostMemInfo hmem = query_host_mem_info();
+    const uint64_t ram_cap =
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+
+    // Restore GPU/KV state first; keep in RAM Radix Tree when it fits within the RAM cap.
+    if (!restore_checkpoint_entry(*disk_cp, err)) {
+        return false;
+    }
+
+    out_restored_tokens = static_cast<uint32_t>(disk_cp->tokens.size());
+    const double restore_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[extensa] prefix-cache: restored %u tokens from disk (%.1f MiB in %.1f ms)\n",
+                 out_restored_tokens, static_cast<double>(file_bytes) / (1024.0 * 1024.0), restore_ms);
+
+    if (new_bytes <= ram_cap &&
+        (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20))) {
+        if (ram_cap > new_bytes) {
+            radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp);
+        }
+        disk_cp->last_used_seq = radix_cache_.next_lru();
+        PrefixCheckpoint* stored = radix_cache_.insert(std::move(disk_cp));
+        radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored);
+    }
     return true;
 }
 
@@ -5192,12 +5283,24 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         if (!save_checkpoint_entry(err)) return false;
     }
 
-    // 3. O(prompt_len) Radix Tree longest-prefix lookup across all cached conversation branches!
-    if (PrefixCheckpoint* best = radix_cache_.find_longest_prefix(prompt_ids, /*allow_exact=*/false)) {
-        if (!restore_checkpoint_entry(*best, err)) return false;
-        out_cached_tokens = static_cast<uint32_t>(best->tokens.size());
-        radix_cache_.record_hit(out_cached_tokens);
-        return prefill_tail_with_checkpoints(out_cached_tokens);
+    // 3. O(prompt_len) Radix Tree longest-prefix lookup across RAM and optional persistent NVMe disk cache!
+    {
+        PrefixCheckpoint* best = radix_cache_.find_longest_prefix(prompt_ids, /*allow_exact=*/false);
+        const uint32_t ram_len = best ? static_cast<uint32_t>(best->tokens.size()) : 0u;
+        uint32_t disk_toks = 0u;
+        err.clear();
+        if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/false, ram_len, disk_toks, err)) {
+            out_cached_tokens = disk_toks;
+            radix_cache_.record_hit(out_cached_tokens);
+            return prefill_tail_with_checkpoints(out_cached_tokens);
+        }
+        if (!err.empty()) return false;
+        if (best) {
+            if (!restore_checkpoint_entry(*best, err)) return false;
+            out_cached_tokens = static_cast<uint32_t>(best->tokens.size());
+            radix_cache_.record_hit(out_cached_tokens);
+            return prefill_tail_with_checkpoints(out_cached_tokens);
+        }
     }
 
     // 4. Cold start: reset, infer system boundary if omitted, and prefill into Radix Tree!
@@ -5496,21 +5599,33 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
             start_off = history_tokens_.size();
             out_cached_tokens = static_cast<uint32_t>(start_off);
             radix_cache_.record_hit(out_cached_tokens);
-        } else if (PrefixCheckpoint* best = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true)) {
-            if (!restore_checkpoint_entry(*best, err)) return false;
-            start_off = best->tokens.size();
-            out_cached_tokens = static_cast<uint32_t>(start_off);
-            radix_cache_.record_hit(out_cached_tokens);
         } else {
-            radix_cache_.record_miss();
-            if (!reset(err)) return false;
-            if (sys_prefix_hint >= 8u && sys_prefix_hint <= first_vision_idx) {
-                if (!forward_batch(out_expanded_ids.data(), sys_prefix_hint, /*compute_last_logits=*/false,
-                                   err, cancel, out_cancelled)) {
-                    return false;
+            PrefixCheckpoint* best = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true);
+            const uint32_t ram_len = best ? static_cast<uint32_t>(best->tokens.size()) : 0u;
+            uint32_t disk_toks = 0u;
+            err.clear();
+            if (try_restore_disk_prefix(text_prefix, /*allow_exact=*/true, ram_len, disk_toks, err)) {
+                start_off = disk_toks;
+                out_cached_tokens = disk_toks;
+                radix_cache_.record_hit(out_cached_tokens);
+            } else if (!err.empty()) {
+                return false;
+            } else if (best) {
+                if (!restore_checkpoint_entry(*best, err)) return false;
+                start_off = best->tokens.size();
+                out_cached_tokens = static_cast<uint32_t>(start_off);
+                radix_cache_.record_hit(out_cached_tokens);
+            } else {
+                radix_cache_.record_miss();
+                if (!reset(err)) return false;
+                if (sys_prefix_hint >= 8u && sys_prefix_hint <= first_vision_idx) {
+                    if (!forward_batch(out_expanded_ids.data(), sys_prefix_hint, /*compute_last_logits=*/false,
+                                       err, cancel, out_cancelled)) {
+                        return false;
+                    }
+                    if (!save_checkpoint_entry(err)) return false;
+                    start_off = sys_prefix_hint;
                 }
-                if (!save_checkpoint_entry(err)) return false;
-                start_off = sys_prefix_hint;
             }
         }
     } else {

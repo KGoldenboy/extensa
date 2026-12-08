@@ -155,6 +155,18 @@ bool gdn_conv_silu_window(float* hist_dev,
                           bool write_hist = true,
                           uint32_t branch_split = 0u);
 
+// 2D-parallel 4-tap causal conv1d + SiLU + 3-step history update for prefill (bit-exact with gdn_conv_silu_window).
+// Requires qkv_in_dev != qkv_out_dev (falls back to gdn_conv_silu_window if in-place).
+bool gdn_conv_silu_prefill_par(float* hist_dev,
+                               const float* qkv_in_dev,
+                               const float* conv_w_dev,
+                               float* qkv_out_dev,
+                               uint32_t batch,
+                               uint32_t channels,
+                               void* stream,
+                               std::string& err,
+                               bool write_hist = true);
+
 // Stage 4 R4: Commit `accepted` pre-conv QKV rows into ALL 30 immutable GDN 3-slot conv histories in 1 launch (~3 us).
 // When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
 bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
@@ -272,6 +284,67 @@ bool gdn_out_norm_gate(const float* attn_dev,
                        void* stream,
                        std::string& err,
                        uint32_t batch = 1);
+
+// Required scratch buffer size (bytes, 256-byte aligned sub-buffers) for Chunk-64 WY GDN prefill.
+// At batch=256, h_v=32: 9,437,696 bytes (~9.00 MiB), fitting inside forward_prefill_gpu's idle 16 MiB d_m_moe_inter.
+uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v = 32u);
+
+// Chunk-64 32x32 Schur-Complement WY GDN prefill stage 1 (prep):
+// Fuses L2-norm of Q/K, gate/beta calculation, intra-chunk causal M_qk, parallel 32x32 Schur-complement
+// inversion T = (I + A)^-1, and WY factors W_chunk / U_tilde into `scratch_dev`.
+// Inputs: post-conv FP32 qkv_dev [batch, qkv_stride], raw alpha_dev / beta_in_dev [batch, h_v],
+//         dt_bias_dev / a_negexp_dev [h_v]. Head dim must be 128.
+bool gdn_wy_prep(const float* qkv_dev,
+                 const float* alpha_dev,
+                 const float* beta_in_dev,
+                 const float* dt_bias_dev,
+                 const float* a_negexp_dev,
+                 void* scratch_dev,
+                 uint32_t batch,
+                 uint32_t qkv_stride,
+                 uint32_t key_dim,
+                 uint32_t h_k,
+                 uint32_t h_v,
+                 float eps,
+                 void* stream,
+                 std::string& err);
+
+// Chunk-64 WY GDN prefill stage 2 (state carry & output):
+// Consumes `scratch_dev` produced by gdn_wy_prep, carries FP32 state_dev [h_v, 128(K), 128(V)] in registers
+// across all chunks (coalesced SMEM transpose on load/store), and writes raw FP32 output [batch, h_v * 128].
+// If out_dev == nullptr, skips writing output (state-only update); if write_state == false, leaves state_dev unmodified.
+bool gdn_wy_state_and_out(float* state_dev,
+                          const void* scratch_dev,
+                          float* out_dev,
+                          uint32_t batch,
+                          uint32_t h_v,
+                          void* stream,
+                          std::string& err,
+                          bool write_state = true);
+
+// End-to-end Chunk-64 WY GDN prefill: gdn_wy_prep + gdn_wy_state_and_out + optional gdn_out_norm_gate.
+// If z_dev != nullptr && gamma_dev != nullptr && out_dev != nullptr, applies RMSNorm(o) * gamma * sigmoid(z)
+// into out_dev (supports in-place z_dev == out_dev when raw_out_scratch_dev != nullptr).
+bool gdn_wy_prefill(float* state_dev,
+                    const float* qkv_dev,
+                    const float* alpha_dev,
+                    const float* beta_in_dev,
+                    const float* dt_bias_dev,
+                    const float* a_negexp_dev,
+                    float* out_dev,
+                    void* scratch_dev,
+                    uint32_t batch,
+                    uint32_t qkv_stride,
+                    uint32_t key_dim,
+                    uint32_t h_k,
+                    uint32_t h_v,
+                    void* stream,
+                    std::string& err,
+                    const float* z_dev = nullptr,
+                    const float* gamma_dev = nullptr,
+                    float eps = 1e-6f,
+                    bool write_state = true,
+                    float* raw_out_scratch_dev = nullptr);
 
 // Lossless INT8 KV cache cell: 256 int8 values + 4 FP16 scales (one per 64 dims) = 264 bytes/head.
 // Phase 8 Elastic Demand-Paged KV + Indexer Layout (1,024 tokens per page across all 10 QSA layers):

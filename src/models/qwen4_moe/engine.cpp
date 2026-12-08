@@ -4562,6 +4562,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (!blas_.dequant_q6_to_bf16(lw.gdn_z, w_z, stream_, err)) return fail();
             if (!blas_.dequant_q6_to_bf16(lw.gdn_out, w_out, stream_, err)) return fail();
 
+            // Alias Chunk-64 WY GDN prefill scratch onto idle 16 MiB d_m_moe_inter (needs <= 9.0 MiB for T<=256; 0 extra VRAM!).
+            EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(T, S::kGdnValHeads) <=
+                           static_cast<uint64_t>(kMaxWavePairs) * S::kMoeInter * sizeof(uint16_t));
             for (uint32_t off = 0; off < batch; off += T) {
                 const uint32_t tc = std::min<uint32_t>(T, batch - off);
                 const uint16_t* mx_bf16 = d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
@@ -4571,17 +4574,27 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     return fail();
                 if (!blas_.gemm_bf16_raw(lw.gdn_in_b, mx_bf16, d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
                     return fail();
-                if (!kernels::gdn_conv_silu_window(d_gdn_conv_hist_[gdn_idx], d_t_tmp8192, lw.gdn_conv1d, d_t_xn,
-                                                   tc, S::kGdnQkvDim, nullptr, 0, 0, stream_, err))
+                if (!kernels::gdn_conv_silu_prefill_par(d_gdn_conv_hist_[gdn_idx], d_t_tmp8192, lw.gdn_conv1d, d_t_xn,
+                                                        tc, S::kGdnQkvDim, stream_, err))
                     return fail();
-                if (!kernels::gdn_preprocess_window(d_t_xn, d_t_small_a, d_t_small_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
-                                                    d_t_small_a, d_t_small_b, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err))
-                    return fail();
-                if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
-                                                   tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                   stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
-                    return fail();
+                if (tc >= 16u) {
+                    if (!kernels::gdn_wy_prefill(d_gdn_state_[gdn_idx], d_t_xn, d_t_small_a, d_t_small_b,
+                                                 lw.gdn_dt_bias, lw.gdn_a_negexp, d_t_tmp4096,
+                                                 d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                 S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                 d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                 /*raw_out_scratch_dev=*/d_t_tmp8192))
+                        return fail();
+                } else {
+                    if (!kernels::gdn_preprocess_window(d_t_xn, d_t_small_a, d_t_small_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
+                                                        d_t_small_a, d_t_small_b, tc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                        S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err))
+                        return fail();
+                    if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
+                                                       tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                       stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
+                        return fail();
+                }
                 if (!blas_.convert_f32_to_bf16(d_t_tmp4096, d_t_x_bf16, tc * S::kGdnValDim, stream_, err)) return fail();
                 if (!blas_.gemm_bf16_raw(w_out, d_t_x_bf16, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                          tc, S::kHiddenSize, S::kGdnValDim, stream_, err))

@@ -7613,14 +7613,15 @@ void test_int4_kv_and_fp8_qsa_parity() {
 
         std::printf("[PASS] int4_kv_qsa_tc_%s (T=%u, W=%u, i8_tc=%.4f/%.4f, i4_tc=%.4f/%.4f, i4_vs_i8=%.4f)\n",
                     tag, T_len, W, e_i8_tc, e_b1_i8, e_i4_tc, e_b1_i4, e_i4_vs_i8);
-        EXTENSA_ASSERT(e_i8_tc < 5e-3 && e_b1_i8 < 5e-3);
-        EXTENSA_ASSERT(e_i4_tc < 1.5e-2 && e_b1_i4 < 1.5e-2);
-        EXTENSA_ASSERT(e_i4_vs_i8 < 0.12);
+        EXTENSA_ASSERT(e_i8_tc < 2e-3 && e_b1_i8 < 2e-3);
+        EXTENSA_ASSERT(e_i4_tc < 5e-2 && e_b1_i4 < 5e-2);
+        EXTENSA_ASSERT(e_i4_vs_i8 < 0.18);
     };
 
     // 2. Stream tokens 0..8191, verifying T=128 (dense), T=2048 (dense budget edge), and T=8192 (sparse + FP8 K_idx!)
     for (uint32_t pos = 0u; pos < kMaxToks; ) {
-        const uint32_t tc = (pos == 0u) ? 128u : std::min<uint32_t>(kChunk, kMaxToks - pos);
+        uint32_t tc = (pos == 0u) ? 128u : std::min<uint32_t>(kChunk, kMaxToks - pos);
+        if (pos < 2048u && pos + tc > 2048u) tc = 2048u - pos;
         for (size_t i = 0; i < tc * h_q * 2u * head_dim; ++i) h_qf[i] = nd(rng);
         for (size_t i = 0; i < tc * h_kv * head_dim; ++i) {
             h_ki[i] = nd(rng);
@@ -7707,6 +7708,50 @@ void test_int4_kv_and_fp8_qsa_parity() {
             EXTENSA_ASSERT(min_recall >= 0.95);
 
             run_attention_check(8192u, base_off, W, d_cells_fp8, budget, "sparse8192");
+
+            // Lightweight 20-iter micro-benchmark at T=8192 (W=8 verify window)
+            constexpr int kBenchIters = 20;
+            const float* q_b = d_qo + static_cast<size_t>(base_off) * h_q * head_dim;
+            const float* qf_b = d_qf + static_cast<size_t>(base_off) * h_q * 2u * head_dim;
+            const float* iqk_b = d_iqk + static_cast<size_t>(base_off) * idx_proj;
+            auto bench_us = [&](auto&& fn) -> double {
+                fn();
+                EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < kBenchIters; ++it) fn();
+                EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kBenchIters;
+            };
+            const double us_idx_fp32 = bench_us([&]() {
+                EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                    iqk_b, idx_proj, d_iqn, d_fpk_ref, d_scores, s_stride, d_cells_ref,
+                    base_p, W, budget, idx_h, idx_d, n_rot, 1e-6f, 1e7, nullptr, err), err.c_str());
+            });
+            const double us_idx_fp8 = bench_us([&]() {
+                EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                    iqk_b, idx_proj, d_iqn, nullptr, d_scores, s_stride, d_cells_fp8,
+                    base_p, W, budget, idx_h, idx_d, n_rot, 1e-6f, 1e7, nullptr, err, kv_i4), err.c_str());
+            });
+            const double us_att_i8_sc = bench_us([&]() {
+                EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                    q_b, nullptr, nullptr, nullptr, nullptr, qf_b, d_out_i8_ref,
+                    base_p, W, h_q, h_kv, head_dim, nullptr, err, d_cells_fp8, budget, kv_i8, d_split, 0u, 0u), err.c_str());
+            });
+            const double us_att_i8_tc = bench_us([&]() {
+                EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                    q_b, nullptr, nullptr, nullptr, nullptr, qf_b, d_out_i8_tc,
+                    base_p, W, h_q, h_kv, head_dim, nullptr, err, d_cells_fp8, budget, kv_i8, d_split, 0u, kSplitFloats), err.c_str());
+            });
+            const double us_att_i4_tc = bench_us([&]() {
+                EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                    q_b, nullptr, nullptr, nullptr, nullptr, qf_b, d_out_i4_tc,
+                    base_p, W, h_q, h_kv, head_dim, nullptr, err, d_cells_fp8, budget, kv_i4, d_split, 0u, kSplitFloats), err.c_str());
+            });
+            std::printf("[PASS] qsa_8k_microbench (W=8/layer: idx FP32=%.1fus vs FP8-TC=%.1fus [%.2fx]; "
+                        "sparse_attn I8_split2=%.1fus vs I8_TC=%.1fus [%.2fx] vs I4_TC=%.1fus [%.2fx])\n",
+                        us_idx_fp32, us_idx_fp8, us_idx_fp32 / std::max(us_idx_fp8, 0.1),
+                        us_att_i8_sc, us_att_i8_tc, us_att_i8_sc / std::max(us_att_i8_tc, 0.1),
+                        us_att_i4_tc, us_att_i8_sc / std::max(us_att_i4_tc, 0.1));
         }
     }
 

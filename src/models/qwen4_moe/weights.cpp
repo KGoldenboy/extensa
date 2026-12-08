@@ -724,7 +724,8 @@ bool Qwen4Weights::map_expert_store(const std::string& model_dir, const SafeTens
 
 bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
                                          uint64_t headroom_bytes,
-                                         std::string& err) {
+                                         std::string& err,
+                                         bool q4_kv_override) {
     using S = Qwen4A3BShape;
     expert_cache_slots = 0;
     uint64_t free_now = 0, total_now = 0;
@@ -735,7 +736,8 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
     const uint64_t cache_pool = free_now - headroom_bytes;
     // Allow surplus slots above kTotalExperts for elastic KV pages on 24-32 GB+ GPUs (0 expert evictions!).
     const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
-    const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * 7ull;
+    const uint64_t slots_per_kv_page = (q4_kv || q4_kv_override) ? 4ull : 7ull;
+    const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
     uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, max_pool_slots));
     if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
         const int v = std::atoi(env_max);

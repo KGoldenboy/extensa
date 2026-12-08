@@ -118,9 +118,9 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     p.gdn_state_vram_bytes = static_cast<uint64_t>(S::kNumGdnLayers) * S::kGdnValHeads * S::kGdnHeadDim * S::kGdnHeadDim * 4 +
                              (4ull << 20);
 
-    // Phase 8 Elastic Demand-Paged QSA KV + Indexer: 0 MiB static reservation!
-    // Pages (1,024 tokens = 11.56 MiB = 7 expert slots) are borrowed lazily from tail expert slots
-    // and spill seamlessly to GPU-mapped pinned host RAM past the hot VRAM KV cap (~32K tokens).
+    // Phase 8 Elastic Demand-Paged QSA KV + Compressed FP8 Indexer: 0 MiB static reservation!
+    // Pages (1,024 tokens: INT8 = 10.63 MiB = 7 slots; INT4 = 5.94 MiB = 4 slots) are borrowed lazily from tail
+    // expert slots and spill seamlessly to GPU-mapped pinned host RAM past the hot VRAM KV cap.
     p.qsa_kv_vram_bytes = 2ull << 20;
 
     // Runtime activations + scratch (with headroom for batched prefill)
@@ -132,7 +132,8 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     if (avail_vram > fixed_vram) {
         const uint64_t pool = avail_vram - fixed_vram;
         const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
-        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * 7ull;
+        const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
+        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
         const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(pool / S::kExpertSlotBytes, max_pool_slots));
         p.expert_cache_slots = slots;
         p.expert_cache_vram_bytes = static_cast<uint64_t>(slots) * S::kExpertSlotBytes;
@@ -156,8 +157,9 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
                 mib(dev.l2_cache_bytes), mib(dev.max_persisting_l2_bytes));
     std::printf("  [VRAM] Dense weights (%s): %6.2f GiB\n", p.fp8_dense ? "Q6/MXFP8" : "BF16", gib(p.dense_vram_bytes));
     std::printf("  [VRAM] GDN state (FP32, L2-fit):  %6.1f MiB (constant at any ctx)\n", mib(p.gdn_state_vram_bytes));
-    std::printf("  [VRAM] QSA KV @ %uK (elastic):   %6.1f MiB static (on-demand 1K pages + host cold spill)\n",
-                p.ctx_tokens / 1024, mib(p.qsa_kv_vram_bytes));
+    std::printf("  [VRAM] QSA KV @ %uK (%s):    %6.1f MiB static (%u slots/1K page + 0.32 MiB/1K FP8 idx)\n",
+                p.ctx_tokens / 1024, p.q4_kv ? "INT4 elastic" : "INT8 elastic", mib(p.qsa_kv_vram_bytes),
+                p.q4_kv ? 4u : 7u);
     std::printf("  [VRAM] Workspace / scratch:       %6.1f MiB\n", mib(p.workspace_vram_bytes));
     std::printf("  [VRAM] Unified Expert Cache:      %6.2f GiB (%u / %u slots = %.1f%%)\n",
                 gib(p.expert_cache_vram_bytes), p.expert_cache_slots, Qwen4A3BShape::kTotalExperts,

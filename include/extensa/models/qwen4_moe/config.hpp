@@ -48,7 +48,7 @@ struct MemoryPlan {
     uint64_t ple_ssd_bytes{0};
     uint32_t ctx_tokens{32768};
     bool fp8_dense{true};
-    bool q4_kv{true};
+    bool q4_kv{false};
 };
 
 bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& err);

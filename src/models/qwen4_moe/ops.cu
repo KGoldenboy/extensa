@@ -1,3 +1,4 @@
+#include "extensa/core/assert.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/ops/fp_unpack.cuh"
@@ -66,6 +67,71 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
     __trap();
 #endif
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#else
+    (void) d0; (void) d1; (void) d2; (void) d3;
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    __trap();
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+__device__ __forceinline__ void mma_m16n8k32_fp8(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+#endif
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
+[[maybe_unused]] __device__ __forceinline__ uint32_t fp8x2_to_f16x2_u32(uint16_t pair) {
+    const __half2_raw r = ::extensa::ops::fp8x2_e4m3_to_halfraw2(pair);
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+#endif
+
+__device__ __forceinline__ uint16_t f32x2_to_fp8x2_u16(float a, float b) {
+    return static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ uint32_t pack_f32x2_f16x2_u32(float a, float b) {
+    const __half2 h2 = __halves2half2(__float2half(a), __float2half(b));
+    return *reinterpret_cast<const uint32_t*>(&h2);
+}
+
+// Exact 100%-lossless 4-bit sign-magnitude (bit3=sign, bits0..2=|q| in 0..7) -> FP8-E4M3!
+// 6 hardware instructions (__byte_perm + sign-bit scatter) for 4 elements; zero memory traffic.
+__device__ __forceinline__ uint32_t int4x4_to_fp8x4(uint32_t nibs16) {
+    const uint32_t mag = __byte_perm(0x44403800u, 0x4E4C4A48u, nibs16 & 0x7777u);
+    const uint32_t sgn = ((nibs16 & 0x0008u) << 4) | ((nibs16 & 0x0080u) << 8)
+                       | ((nibs16 & 0x0800u) << 12) | ((nibs16 & 0x8000u) << 16);
+    return mag | sgn;
+}
+
+__device__ __forceinline__ float decode_i4_nib(uint32_t pk, uint32_t shift) {
+    const uint32_t nib = (pk >> shift) & 0xFu;
+    const int mag = static_cast<int>(nib & 7u);
+    return static_cast<float>((nib & 8u) ? -mag : mag);
 }
 
 bool check_launch(const char* name, std::string& err) {
@@ -1667,11 +1733,34 @@ __device__ __forceinline__ void quantize_256_i8_group64(const float val,
     }
 }
 
+// Sign-Magnitude Group-32 INT4 quantization: 256 threads = 8 warps = 8 groups of 32 dims!
+// Bit 3 = sign, bits 0..2 = |q| in 0..7; packed 2 nibbles/byte -> 128 B + 8 FP16 scales.
+// Zero __syncthreads() required (each group-32 is exactly one warp).
+__device__ __forceinline__ void quantize_256_i4_group32(const float val,
+                                                        uint32_t tid,
+                                                        uint8_t* dst_q4,
+                                                        uint16_t* dst_sc) {
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const float amax = warp_max(fabsf(val));
+    const __half h_sc = __float2half(fmaxf(amax * (1.0f / 7.0f), 1e-6f));
+    const float sc = fmaxf(__half2float(h_sc), 1e-6f);
+    if (lane == 0u) {
+        dst_sc[wid] = *reinterpret_cast<const uint16_t*>(&h_sc);
+    }
+    const int q_s = max(-7, min(7, __float2int_rn(val / sc)));
+    const uint32_t nib = static_cast<uint32_t>((q_s < 0) ? (8 | (-q_s)) : q_s);
+    const uint32_t nib_hi = __shfl_down_sync(0xffffffffu, nib, 1);
+    if ((tid & 1u) == 0u) {
+        dst_q4[tid >> 1] = static_cast<uint8_t>((nib_hi << 4) | (nib & 0xFu));
+    }
+}
+
 __device__ __forceinline__ const uint8_t* kv_layer_page_ro(QsaKvView kv, uint32_t page_id) {
-    return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * QsaKvView::kLayerStride;
+    return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * kv.layer_stride();
 }
 __device__ __forceinline__ uint8_t* kv_layer_page_rw(QsaKvView kv, uint32_t page_id) {
-    return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * QsaKvView::kLayerStride;
+    return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * kv.layer_stride();
 }
 __device__ __forceinline__ const float* kv_layer_idx_pool_ro(QsaKvView kv, uint32_t page_id) {
     if (kv.idx_pages != nullptr) {
@@ -1690,6 +1779,24 @@ __device__ __forceinline__ float* kv_layer_idx_pool_rw(QsaKvView kv, uint32_t pa
         }
     }
     return reinterpret_cast<float*>(kv_layer_page_rw(kv, page_id) + QsaKvView::kIdxPoolOff);
+}
+__device__ __forceinline__ const uint8_t* kv_layer_idx_fp8_ro(QsaKvView kv, uint32_t page_id) {
+    if (kv.idx_pages != nullptr) {
+        const uint8_t* ip = kv.idx_pages[page_id];
+        if (ip != nullptr) {
+            return ip + static_cast<size_t>(kv.layer_idx) * QsaKvView::kIdxFp8LayerStride;
+        }
+    }
+    return kv_layer_page_ro(kv, page_id) + kv.idx_pool_off();
+}
+__device__ __forceinline__ uint8_t* kv_layer_idx_fp8_rw(QsaKvView kv, uint32_t page_id) {
+    if (kv.idx_pages != nullptr) {
+        uint8_t* ip = kv.idx_pages[page_id];
+        if (ip != nullptr) {
+            return ip + static_cast<size_t>(kv.layer_idx) * QsaKvView::kIdxFp8LayerStride;
+        }
+    }
+    return kv_layer_page_rw(kv, page_id) + kv.idx_pool_off();
 }
 
 // Grid: (h_q + h_kv + h_kv), Block: 256.
@@ -1757,12 +1864,24 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            quantize_256_i8_group64(val, tid,
-                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim,
-                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        pg + QsaKvView::kQ4KDataOff + row_idx * (head_dim >> 1),
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid,
+                                        reinterpret_cast<int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim,
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u);
+            }
         } else {
             const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
-            quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        reinterpret_cast<uint8_t*>(k_cache) + row_idx * (head_dim >> 1),
+                                        k_scales + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
+            }
         }
     } else {
         const uint32_t h = bid - (h_q + h_kv);
@@ -1771,12 +1890,24 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            quantize_256_i8_group64(val, tid,
-                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim,
-                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        pg + QsaKvView::kQ4VDataOff + row_idx * (head_dim >> 1),
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid,
+                                        reinterpret_cast<int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim,
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u);
+            }
         } else {
             const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
-            quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        reinterpret_cast<uint8_t*>(v_cache) + row_idx * (head_dim >> 1),
+                                        v_scales + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+            }
         }
     }
 }
@@ -1857,12 +1988,24 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            quantize_256_i8_group64(val, tid,
-                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim,
-                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        pg + QsaKvView::kQ4KDataOff + row_idx * (head_dim >> 1),
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid,
+                                        reinterpret_cast<int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim,
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u);
+            }
         } else {
             const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
-            quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        reinterpret_cast<uint8_t*>(k_cache) + row_idx * (head_dim >> 1),
+                                        k_scales + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
+            }
         }
     } else {
         const uint32_t h = bid - (h_q + h_kv);
@@ -1871,12 +2014,24 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            quantize_256_i8_group64(val, tid,
-                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim,
-                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        pg + QsaKvView::kQ4VDataOff + row_idx * (head_dim >> 1),
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid,
+                                        reinterpret_cast<int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim,
+                                        reinterpret_cast<uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u);
+            }
         } else {
             const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
-            quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+            if (kv.q4_kv) {
+                quantize_256_i4_group32(val, tid,
+                                        reinterpret_cast<uint8_t*>(v_cache) + row_idx * (head_dim >> 1),
+                                        v_scales + row_idx * 8u);
+            } else {
+                quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+            }
         }
     }
 }
@@ -1947,7 +2102,23 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                 const float z = normed[pair + half_rot];
                 y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
             }
-            if (kv.pages != nullptr) {
+            if (kv.idx_fp8) {
+                __syncthreads();
+                const float am = warp_max(fabsf(y));
+                if ((d & 31u) == 0u) smem[d >> 5] = am;
+                __syncthreads();
+                const float gm = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+                const __half h_sc = __float2half(fmaxf(gm * (1.0f / 448.0f), 1e-6f));
+                const float sc = fmaxf(__half2float(h_sc), 1e-6f);
+                const uint8_t q8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y / sc, __NV_SATFINITE, __NV_E4M3));
+                uint8_t* ip = kv_layer_idx_fp8_rw(kv, b >> QsaKvView::kPageIdxShift);
+                const uint32_t lb = b & QsaKvView::kPageIdxMask;
+                ip[static_cast<size_t>(lb) * idx_dim + d] = q8;
+                if (d == 0u) {
+                    reinterpret_cast<uint16_t*>(ip + QsaKvView::kIdxFp8ScaleOff)[lb] =
+                        *reinterpret_cast<const uint16_t*>(&h_sc);
+                }
+            } else if (kv.pages != nullptr) {
                 float* pk = kv_layer_idx_pool_rw(kv, b >> QsaKvView::kPageIdxShift);
                 pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
             } else {
@@ -1994,21 +2165,41 @@ __global__ void qsa_compact_branch_b_kv_kernel(int8_t* __restrict__ k_cache,
             uint8_t* dpg = kv_layer_page_rw(kv, dst_pos >> QsaKvView::kPageShift);
             const size_t srow = static_cast<size_t>(src_pos & QsaKvView::kPageMask) * h_kv + h;
             const size_t drow = static_cast<size_t>(dst_pos & QsaKvView::kPageMask) * h_kv + h;
-            const uint64_t data_off = is_k ? QsaKvView::kKDataOff : QsaKvView::kVDataOff;
-            const uint64_t sc_off = is_k ? QsaKvView::kKScaleOff : QsaKvView::kVScaleOff;
-            reinterpret_cast<int8_t*>(dpg + data_off)[drow * head_dim + d] =
-                reinterpret_cast<const int8_t*>(spg + data_off)[srow * head_dim + d];
-            if (d < 4u) {
-                reinterpret_cast<uint16_t*>(dpg + sc_off)[drow * 4u + d] =
-                    reinterpret_cast<const uint16_t*>(spg + sc_off)[srow * 4u + d];
+            if (kv.q4_kv) {
+                const uint64_t data_off = is_k ? QsaKvView::kQ4KDataOff : QsaKvView::kQ4VDataOff;
+                const uint64_t sc_off = is_k ? QsaKvView::kQ4KScaleOff : QsaKvView::kQ4VScaleOff;
+                const uint32_t half_dim = head_dim >> 1;
+                if (d < half_dim) {
+                    (dpg + data_off)[drow * half_dim + d] = (spg + data_off)[srow * half_dim + d];
+                }
+                if (d < 8u) {
+                    reinterpret_cast<uint16_t*>(dpg + sc_off)[drow * 8u + d] =
+                        reinterpret_cast<const uint16_t*>(spg + sc_off)[srow * 8u + d];
+                }
+            } else {
+                const uint64_t data_off = is_k ? QsaKvView::kKDataOff : QsaKvView::kVDataOff;
+                const uint64_t sc_off = is_k ? QsaKvView::kKScaleOff : QsaKvView::kVScaleOff;
+                reinterpret_cast<int8_t*>(dpg + data_off)[drow * head_dim + d] =
+                    reinterpret_cast<const int8_t*>(spg + data_off)[srow * head_dim + d];
+                if (d < 4u) {
+                    reinterpret_cast<uint16_t*>(dpg + sc_off)[drow * 4u + d] =
+                        reinterpret_cast<const uint16_t*>(spg + sc_off)[srow * 4u + d];
+                }
             }
         } else {
             const size_t srow = static_cast<size_t>(src_pos) * h_kv + h;
             const size_t drow = static_cast<size_t>(dst_pos) * h_kv + h;
             int8_t* dc = is_k ? k_cache : v_cache;
             uint16_t* ds = is_k ? k_scales : v_scales;
-            dc[drow * head_dim + d] = dc[srow * head_dim + d];
-            if (d < 4u) ds[drow * 4u + d] = ds[srow * 4u + d];
+            if (kv.q4_kv) {
+                const uint32_t half_dim = head_dim >> 1;
+                auto* du8 = reinterpret_cast<uint8_t*>(dc);
+                if (d < half_dim) du8[drow * half_dim + d] = du8[srow * half_dim + d];
+                if (d < 8u) ds[drow * 8u + d] = ds[srow * 8u + d];
+            } else {
+                dc[drow * head_dim + d] = dc[srow * head_dim + d];
+                if (d < 4u) ds[drow * 4u + d] = ds[srow * 4u + d];
+            }
         }
     }
 }
@@ -2061,7 +2252,23 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
         const float z = normed[pair + half_rot];
         y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
     }
-    if (kv.pages != nullptr) {
+    if (kv.idx_fp8) {
+        __syncthreads();
+        const float am = warp_max(fabsf(y));
+        if ((d & 31u) == 0u) smem[d >> 5] = am;
+        __syncthreads();
+        const float gm = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+        const __half h_sc = __float2half(fmaxf(gm * (1.0f / 448.0f), 1e-6f));
+        const float sc = fmaxf(__half2float(h_sc), 1e-6f);
+        const uint8_t q8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y / sc, __NV_SATFINITE, __NV_E4M3));
+        uint8_t* ip = kv_layer_idx_fp8_rw(kv, b >> QsaKvView::kPageIdxShift);
+        const uint32_t lb = b & QsaKvView::kPageIdxMask;
+        ip[static_cast<size_t>(lb) * idx_dim + d] = q8;
+        if (d == 0u) {
+            reinterpret_cast<uint16_t*>(ip + QsaKvView::kIdxFp8ScaleOff)[lb] =
+                *reinterpret_cast<const uint16_t*>(&h_sc);
+        }
+    } else if (kv.pages != nullptr) {
         float* pk = kv_layer_idx_pool_rw(kv, b >> QsaKvView::kPageIdxShift);
         pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
     } else {
@@ -2472,6 +2679,257 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
     }
 }
 
+// 26-SM FP8-TC QSA Indexer Scorer for compressed group-4 FP8-E4M3 + FP16 scale K_idx (batch <= 8).
+// Loads each 32-block FP8 K_idx tile ONCE for up to 8 verify tokens (2 M-groups x 4 N-warps = 8 warps).
+// Uses native mma.sync.m16n8k32.e4m3 on sm_89+/sm_120a/sm_121a and mma.sync.m16n8k16.f16 fallback on sm_86.
+__global__ void __launch_bounds__(256, 2)
+qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
+                                      uint32_t idx_qk_stride,
+                                      const float* __restrict__ q_ln,
+                                      float* __restrict__ block_scores_batch,
+                                      uint32_t scores_stride,
+                                      int32_t orig_base_pos,
+                                      uint32_t step_off,
+                                      uint32_t batch,
+                                      int32_t budget,
+                                      uint32_t idx_heads,
+                                      uint32_t idx_dim,
+                                      uint32_t n_rot,
+                                      float eps,
+                                      float theta_scale,
+                                      QsaKvView kv,
+                                      uint32_t branch_split,
+                                      int32_t rope_delta,
+                                      const int32_t* __restrict__ mrope_pos_3d_all) {
+    struct IdxFp8TcSmem {
+        alignas(16) uint8_t s_q[8][4][128];   // 4,096 B
+        alignas(16) float s_qsc[8][4];        //   128 B
+        alignas(16) uint8_t s_k[32][136];     // 4,352 B (+8B pad -> 0 bank conflicts)
+        alignas(16) float s_ksc[32];          //   128 B
+        alignas(16) float s_norm[2][128];     // 1,024 B
+        alignas(16) float s_red[8];           //    32 B
+    };
+    static_assert(sizeof(IdxFp8TcSmem) <= 12288u, "IdxFp8TcSmem must fit well within 48 KiB");
+    __shared__ IdxFp8TcSmem sm;
+
+    if (batch == 0u || batch > 8u || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t grp = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+    const uint32_t half_rot = n_rot >> 1;
+    const uint32_t half_blk = tid >> 7;
+    const uint32_t d = tid & 127u;
+
+    // Zero s_q and s_qsc unconditionally so padded tokens/heads are strictly 0.
+    for (uint32_t i = tid; i < 8u * 4u * 128u; i += 256u) {
+        (&sm.s_q[0][0][0])[i] = 0u;
+    }
+    if (tid < 32u) {
+        (&sm.s_qsc[0][0])[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    // 1. Prepare RMSNorm + RoPE + FP8-E4M3 queries for active sparse rows (CTA-uniform outer loops).
+    for (uint32_t step = 0u; step < batch; ++step) {
+        const uint32_t gstep = step_off + step;
+        const bool is_b = (branch_split > 0u && gstep >= branch_split);
+        const int32_t cur_pos = is_b ? (orig_base_pos + 1 + static_cast<int32_t>(gstep - branch_split))
+                                     : (orig_base_pos + static_cast<int32_t>(gstep));
+        const uint32_t seq_len = static_cast<uint32_t>(cur_pos + 1);
+        if (static_cast<int32_t>(seq_len) <= budget) continue;
+        const float* q_raw = idx_qk_batch + static_cast<size_t>(step) * idx_qk_stride;
+
+        for (uint32_t h0 = 0u; h0 < idx_heads; h0 += 2u) {
+            const uint32_t h = h0 + half_blk;
+            const float x = (h < idx_heads) ? q_raw[static_cast<size_t>(h) * 128u + d] : 0.0f;
+            const float ss = warp_sum(x * x);
+            if (lane == 0u) sm.s_red[wid] = ss;
+            __syncthreads();
+
+            if (h < idx_heads) {
+                const uint32_t wbase = half_blk * 4u;
+                const float tot = sm.s_red[wbase] + sm.s_red[wbase + 1u] + sm.s_red[wbase + 2u] + sm.s_red[wbase + 3u];
+                const float inv_rms = rsqrtf(tot * (1.0f / 128.0f) + eps);
+                sm.s_norm[half_blk][d] = x * inv_rms * q_ln[d];
+            }
+            __syncthreads();
+
+            float y = 0.0f;
+            if (h < idx_heads) {
+                y = sm.s_norm[half_blk][d];
+                if (d < n_rot) {
+                    const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
+                    const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                               ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
+                                               : (cur_pos + rope_delta);
+                    const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
+                    float s_ang, c_ang;
+                    sincosf(angle, &s_ang, &c_ang);
+                    const float a = sm.s_norm[half_blk][pair];
+                    const float z = sm.s_norm[half_blk][pair + half_rot];
+                    y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
+                }
+            }
+            const float am = warp_max(fabsf(y));
+            if (lane == 0u) sm.s_red[wid] = am;
+            __syncthreads();
+
+            if (h < idx_heads) {
+                const uint32_t wbase = half_blk * 4u;
+                const float gm = fmaxf(fmaxf(sm.s_red[wbase], sm.s_red[wbase + 1u]),
+                                       fmaxf(sm.s_red[wbase + 2u], sm.s_red[wbase + 3u]));
+                const float qsc = fmaxf(gm * (1.0f / 448.0f), 1e-12f);
+                sm.s_q[step][h][d] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y / qsc, __NV_SATFINITE, __NV_E4M3));
+                if (d == 0u) sm.s_qsc[step][h] = qsc;
+            }
+            __syncthreads();
+        }
+    }
+
+    // 2. Map 8 warps = 2 M-groups (4 tokens x 4 heads = 16 rows each) x 4 N-warps (8 K-blocks each = 32/tile).
+    const uint32_t m_grp = wid >> 2;
+    const uint32_t nw = wid & 3u;
+    const uint32_t bl_lo = m_grp * 4u + (grp >> 2);
+    const uint32_t bl_hi = m_grp * 4u + 2u + (grp >> 2);
+    const uint32_t h_loc = grp & 3u;
+
+    const uint32_t comm_blocks = static_cast<uint32_t>(orig_base_pos + 1) >> 2;
+    bool valid_lo = false, valid_hi = false;
+    uint32_t row_blocks_lo = 0u, row_blocks_hi = 0u;
+    if (bl_lo < batch) {
+        const uint32_t gs = step_off + bl_lo;
+        const bool is_b = (branch_split > 0u && gs >= branch_split);
+        const uint32_t sl = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gs - branch_split))
+                                 : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gs) + 1);
+        valid_lo = (static_cast<int32_t>(sl) > budget);
+        row_blocks_lo = is_b ? comm_blocks : (sl >> 2);
+    }
+    if (bl_hi < batch) {
+        const uint32_t gs = step_off + bl_hi;
+        const bool is_b = (branch_split > 0u && gs >= branch_split);
+        const uint32_t sl = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gs - branch_split))
+                                 : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gs) + 1);
+        valid_hi = (static_cast<int32_t>(sl) > budget);
+        row_blocks_hi = is_b ? comm_blocks : (sl >> 2);
+    }
+    const float qsc_lo = (valid_lo && h_loc < idx_heads) ? sm.s_qsc[bl_lo][h_loc] : 0.0f;
+    const float qsc_hi = (valid_hi && h_loc < idx_heads) ? sm.s_qsc[bl_hi][h_loc] : 0.0f;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t qa[4][4];
+#pragma unroll
+    for (uint32_t ki = 0u; ki < 4u; ++ki) {
+        const uint32_t ko = ki * 32u;
+        qa[ki][0] = valid_lo ? *reinterpret_cast<const uint32_t*>(&sm.s_q[bl_lo][h_loc][ko + t4 * 4u]) : 0u;
+        qa[ki][1] = valid_hi ? *reinterpret_cast<const uint32_t*>(&sm.s_q[bl_hi][h_loc][ko + t4 * 4u]) : 0u;
+        qa[ki][2] = valid_lo ? *reinterpret_cast<const uint32_t*>(&sm.s_q[bl_lo][h_loc][ko + 16u + t4 * 4u]) : 0u;
+        qa[ki][3] = valid_hi ? *reinterpret_cast<const uint32_t*>(&sm.s_q[bl_hi][h_loc][ko + 16u + t4 * 4u]) : 0u;
+    }
+#else
+    uint32_t qa16[8][4];
+#pragma unroll
+    for (uint32_t ki = 0u; ki < 8u; ++ki) {
+        const uint32_t ko = ki * 16u;
+        qa16[ki][0] = valid_lo ? fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q[bl_lo][h_loc][ko + t4 * 2u])) : 0u;
+        qa16[ki][1] = valid_hi ? fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q[bl_hi][h_loc][ko + t4 * 2u])) : 0u;
+        qa16[ki][2] = valid_lo ? fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q[bl_lo][h_loc][ko + 8u + t4 * 2u])) : 0u;
+        qa16[ki][3] = valid_hi ? fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q[bl_hi][h_loc][ko + 8u + t4 * 2u])) : 0u;
+    }
+#endif
+
+    const uint32_t max_seq = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step_off + batch));
+    const uint32_t max_blocks = max_seq >> 2;
+    const uint32_t n_splits = gridDim.x;
+    const uint32_t per_sp = (((max_blocks + n_splits - 1u) / n_splits) + 31u) & ~31u;
+    const uint32_t g_start = blockIdx.x * per_sp;
+    const uint32_t g_end = (g_start < max_blocks) ? min(max_blocks, g_start + per_sp) : g_start;
+
+    // 3. CTA-uniform loop over 32-block compressed FP8 K_idx tiles.
+    for (uint32_t gb = g_start; gb < g_end; gb += 32u) {
+        for (uint32_t gl = wid; gl < 32u; gl += 8u) {
+            const uint32_t g = gb + gl;
+            if (g < g_end) {
+                const uint8_t* ip = kv_layer_idx_fp8_ro(kv, g >> QsaKvView::kPageIdxShift);
+                const uint32_t lb = g & QsaKvView::kPageIdxMask;
+                reinterpret_cast<uint32_t*>(&sm.s_k[gl][0])[lane] =
+                    reinterpret_cast<const uint32_t*>(ip + static_cast<size_t>(lb) * 128u)[lane];
+                if (lane == 0u) {
+                    sm.s_ksc[gl] = f16_to_f32(reinterpret_cast<const uint16_t*>(ip + QsaKvView::kIdxFp8ScaleOff)[lb]);
+                }
+            } else {
+                reinterpret_cast<uint32_t*>(&sm.s_k[gl][0])[lane] = 0u;
+                if (lane == 0u) sm.s_ksc[gl] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        const uint32_t kr = nw * 8u + grp;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#pragma unroll
+        for (uint32_t ki = 0u; ki < 4u; ++ki) {
+            const uint32_t ko = ki * 32u;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.s_k[kr][ko + t4 * 4u]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.s_k[kr][ko + 16u + t4 * 4u]);
+            mma_m16n8k32_fp8(d0, d1, d2, d3, qa[ki][0], qa[ki][1], qa[ki][2], qa[ki][3], b0, b1);
+        }
+#else
+#pragma unroll
+        for (uint32_t ki = 0u; ki < 8u; ++ki) {
+            const uint32_t ko = ki * 16u;
+            const uint32_t b0 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_k[kr][ko + t4 * 2u]));
+            const uint32_t b1 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_k[kr][ko + 8u + t4 * 2u]));
+            mma_m16n8k16_f16(d0, d1, d2, d3, qa16[ki][0], qa16[ki][1], qa16[ki][2], qa16[ki][3], b0, b1);
+        }
+#endif
+
+        const uint32_t c0 = nw * 8u + t4 * 2u;
+        const uint32_t c1 = c0 + 1u;
+        const float ksc0 = sm.s_ksc[c0];
+        const float ksc1 = sm.s_ksc[c1];
+
+        // Exact ReLU per head + unconditional warp-wide sum across all 4 heads (lane ^ 4, lane ^ 8).
+        float r0 = fmaxf(0.0f, d0 * qsc_lo * ksc0);
+        float r1 = fmaxf(0.0f, d1 * qsc_lo * ksc1);
+        r0 += __shfl_xor_sync(0xffffffffu, r0, 4);
+        r0 += __shfl_xor_sync(0xffffffffu, r0, 8);
+        r1 += __shfl_xor_sync(0xffffffffu, r1, 4);
+        r1 += __shfl_xor_sync(0xffffffffu, r1, 8);
+
+        float r2 = fmaxf(0.0f, d2 * qsc_hi * ksc0);
+        float r3 = fmaxf(0.0f, d3 * qsc_hi * ksc1);
+        r2 += __shfl_xor_sync(0xffffffffu, r2, 4);
+        r2 += __shfl_xor_sync(0xffffffffu, r2, 8);
+        r3 += __shfl_xor_sync(0xffffffffu, r3, 4);
+        r3 += __shfl_xor_sync(0xffffffffu, r3, 8);
+
+        if (valid_lo && h_loc == 0u) {
+            const uint32_t g0 = gb + c0;
+            const uint32_t g1 = gb + c1;
+            if (g0 < row_blocks_lo && g0 < scores_stride) {
+                block_scores_batch[static_cast<size_t>(bl_lo) * scores_stride + g0] = r0;
+            }
+            if (g1 < row_blocks_lo && g1 < scores_stride) {
+                block_scores_batch[static_cast<size_t>(bl_lo) * scores_stride + g1] = r1;
+            }
+        }
+        if (valid_hi && h_loc == 0u) {
+            const uint32_t g0 = gb + c0;
+            const uint32_t g1 = gb + c1;
+            if (g0 < row_blocks_hi && g0 < scores_stride) {
+                block_scores_batch[static_cast<size_t>(bl_hi) * scores_stride + g0] = r2;
+            }
+            if (g1 < row_blocks_hi && g1 < scores_stride) {
+                block_scores_batch[static_cast<size_t>(bl_hi) * scores_stride + g1] = r3;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // SPEC-05 A0 Kernel 2: Per-row 4-pass 8-bit radix selection + 256-thread parallel ascending compaction!
 __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict__ block_scores_batch,
                                                         uint32_t scores_stride,
@@ -2659,59 +3117,113 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
     // ZERO __syncthreads() inside this entire loop!
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
         const int32_t t = (selected_cells != nullptr) ? selected_cells[idx] : idx;
-        const int8_t* k_row_ptr;
-        const uint16_t* ks_ptr;
-        const int8_t* v_row_ptr;
-        const uint16_t* vs_ptr;
-        if (kv.pages != nullptr) {
-            const uint32_t ut = static_cast<uint32_t>(t);
-            const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
-            const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
-            k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim;
-            ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
-            v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim;
-            vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
-        } else {
-            const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
-            k_row_ptr = k_cache + row_idx * head_dim;
-            ks_ptr = k_scales + row_idx * 4u;
-            v_row_ptr = v_cache + row_idx * head_dim;
-            vs_ptr = v_scales + row_idx * 4u;
-        }
-        const float k_sc = f16_to_f32(ks_ptr[grp]);
-
-        // Coalesced 8-byte (int2) load of 8 int8 K values!
-        const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
-        const int32_t k0 = kb.x;
-        const int32_t k1 = kb.y;
         float dot = 0.0f;
-        dot = fmaf(q0.x, static_cast<float>(static_cast<int8_t>(k0 & 0xFF)), dot);
-        dot = fmaf(q0.y, static_cast<float>(static_cast<int8_t>((k0 >> 8) & 0xFF)), dot);
-        dot = fmaf(q0.z, static_cast<float>(static_cast<int8_t>((k0 >> 16) & 0xFF)), dot);
-        dot = fmaf(q0.w, static_cast<float>(static_cast<int8_t>((k0 >> 24) & 0xFF)), dot);
-        dot = fmaf(q1.x, static_cast<float>(static_cast<int8_t>(k1 & 0xFF)), dot);
-        dot = fmaf(q1.y, static_cast<float>(static_cast<int8_t>((k1 >> 8) & 0xFF)), dot);
-        dot = fmaf(q1.z, static_cast<float>(static_cast<int8_t>((k1 >> 16) & 0xFF)), dot);
-        dot = fmaf(q1.w, static_cast<float>(static_cast<int8_t>((k1 >> 24) & 0xFF)), dot);
-        dot *= k_sc;
+        float k_sc = 0.0f;
+        float v_sc_base = 0.0f;
+        float fv0, fv1, fv2, fv3, fv4, fv5, fv6, fv7;
+        if (kv.q4_kv) {
+            const uint8_t* k_row_ptr;
+            const uint16_t* ks_ptr;
+            const uint8_t* v_row_ptr;
+            const uint16_t* vs_ptr;
+            const uint32_t half_dim = head_dim >> 1;
+            if (kv.pages != nullptr) {
+                const uint32_t ut = static_cast<uint32_t>(t);
+                const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+                const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+                k_row_ptr = pg + QsaKvView::kQ4KDataOff + row_idx * half_dim;
+                ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u;
+                v_row_ptr = pg + QsaKvView::kQ4VDataOff + row_idx * half_dim;
+                vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u;
+            } else {
+                const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+                k_row_ptr = reinterpret_cast<const uint8_t*>(k_cache) + row_idx * half_dim;
+                ks_ptr = k_scales + row_idx * 8u;
+                v_row_ptr = reinterpret_cast<const uint8_t*>(v_cache) + row_idx * half_dim;
+                vs_ptr = v_scales + row_idx * 8u;
+            }
+            const uint32_t grp4 = d0 >> 5;
+            k_sc = f16_to_f32(ks_ptr[grp4]);
+            const uint32_t pk = reinterpret_cast<const uint32_t*>(k_row_ptr)[lane];
+            dot = fmaf(q0.x, decode_i4_nib(pk, 0u), dot);
+            dot = fmaf(q0.y, decode_i4_nib(pk, 4u), dot);
+            dot = fmaf(q0.z, decode_i4_nib(pk, 8u), dot);
+            dot = fmaf(q0.w, decode_i4_nib(pk, 12u), dot);
+            dot = fmaf(q1.x, decode_i4_nib(pk, 16u), dot);
+            dot = fmaf(q1.y, decode_i4_nib(pk, 20u), dot);
+            dot = fmaf(q1.z, decode_i4_nib(pk, 24u), dot);
+            dot = fmaf(q1.w, decode_i4_nib(pk, 28u), dot);
+            dot *= k_sc;
+            v_sc_base = f16_to_f32(vs_ptr[grp4]);
+            const uint32_t pv = reinterpret_cast<const uint32_t*>(v_row_ptr)[lane];
+            fv0 = decode_i4_nib(pv, 0u);
+            fv1 = decode_i4_nib(pv, 4u);
+            fv2 = decode_i4_nib(pv, 8u);
+            fv3 = decode_i4_nib(pv, 12u);
+            fv4 = decode_i4_nib(pv, 16u);
+            fv5 = decode_i4_nib(pv, 20u);
+            fv6 = decode_i4_nib(pv, 24u);
+            fv7 = decode_i4_nib(pv, 28u);
+        } else {
+            const int8_t* k_row_ptr;
+            const uint16_t* ks_ptr;
+            const int8_t* v_row_ptr;
+            const uint16_t* vs_ptr;
+            if (kv.pages != nullptr) {
+                const uint32_t ut = static_cast<uint32_t>(t);
+                const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+                const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+                k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim;
+                ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
+                v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim;
+                vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
+            } else {
+                const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+                k_row_ptr = k_cache + row_idx * head_dim;
+                ks_ptr = k_scales + row_idx * 4u;
+                v_row_ptr = v_cache + row_idx * head_dim;
+                vs_ptr = v_scales + row_idx * 4u;
+            }
+            k_sc = f16_to_f32(ks_ptr[grp]);
+            const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
+            const int32_t k0 = kb.x;
+            const int32_t k1 = kb.y;
+            dot = fmaf(q0.x, static_cast<float>(static_cast<int8_t>(k0 & 0xFF)), dot);
+            dot = fmaf(q0.y, static_cast<float>(static_cast<int8_t>((k0 >> 8) & 0xFF)), dot);
+            dot = fmaf(q0.z, static_cast<float>(static_cast<int8_t>((k0 >> 16) & 0xFF)), dot);
+            dot = fmaf(q0.w, static_cast<float>(static_cast<int8_t>((k0 >> 24) & 0xFF)), dot);
+            dot = fmaf(q1.x, static_cast<float>(static_cast<int8_t>(k1 & 0xFF)), dot);
+            dot = fmaf(q1.y, static_cast<float>(static_cast<int8_t>((k1 >> 8) & 0xFF)), dot);
+            dot = fmaf(q1.z, static_cast<float>(static_cast<int8_t>((k1 >> 16) & 0xFF)), dot);
+            dot = fmaf(q1.w, static_cast<float>(static_cast<int8_t>((k1 >> 24) & 0xFF)), dot);
+            dot *= k_sc;
+            v_sc_base = f16_to_f32(vs_ptr[grp]);
+            const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
+            const int32_t v0 = vb.x;
+            const int32_t v1 = vb.y;
+            fv0 = static_cast<float>(static_cast<int8_t>(v0 & 0xFF));
+            fv1 = static_cast<float>(static_cast<int8_t>((v0 >> 8) & 0xFF));
+            fv2 = static_cast<float>(static_cast<int8_t>((v0 >> 16) & 0xFF));
+            fv3 = static_cast<float>(static_cast<int8_t>((v0 >> 24) & 0xFF));
+            fv4 = static_cast<float>(static_cast<int8_t>(v1 & 0xFF));
+            fv5 = static_cast<float>(static_cast<int8_t>((v1 >> 8) & 0xFF));
+            fv6 = static_cast<float>(static_cast<int8_t>((v1 >> 16) & 0xFF));
+            fv7 = static_cast<float>(static_cast<int8_t>((v1 >> 24) & 0xFF));
+        }
 
         const float score = warp_sum(dot) * inv_sqrt_d;
         const float new_max = fmaxf(m_max, score);
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
-
-        const float v_sc = f16_to_f32(vs_ptr[grp]) * exp_cur;
-        const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
-        const int32_t v0 = vb.x;
-        const int32_t v1 = vb.y;
-        o0 = fmaf(static_cast<float>(static_cast<int8_t>(v0 & 0xFF)), v_sc, o0 * exp_old);
-        o1 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 8) & 0xFF)), v_sc, o1 * exp_old);
-        o2 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 16) & 0xFF)), v_sc, o2 * exp_old);
-        o3 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 24) & 0xFF)), v_sc, o3 * exp_old);
-        o4 = fmaf(static_cast<float>(static_cast<int8_t>(v1 & 0xFF)), v_sc, o4 * exp_old);
-        o5 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 8) & 0xFF)), v_sc, o5 * exp_old);
-        o6 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 16) & 0xFF)), v_sc, o6 * exp_old);
-        o7 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 24) & 0xFF)), v_sc, o7 * exp_old);
+        const float v_sc = v_sc_base * exp_cur;
+        o0 = fmaf(fv0, v_sc, o0 * exp_old);
+        o1 = fmaf(fv1, v_sc, o1 * exp_old);
+        o2 = fmaf(fv2, v_sc, o2 * exp_old);
+        o3 = fmaf(fv3, v_sc, o3 * exp_old);
+        o4 = fmaf(fv4, v_sc, o4 * exp_old);
+        o5 = fmaf(fv5, v_sc, o5 * exp_old);
+        o6 = fmaf(fv6, v_sc, o6 * exp_old);
+        o7 = fmaf(fv7, v_sc, o7 * exp_old);
         l_sum = l_sum * exp_old + exp_cur;
         m_max = new_max;
     }
@@ -2800,57 +3312,113 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
         const int32_t t = (sel != nullptr) ? sel[idx]
                           : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
-        const int8_t* k_row_ptr;
-        const uint16_t* ks_ptr;
-        const int8_t* v_row_ptr;
-        const uint16_t* vs_ptr;
-        if (kv.pages != nullptr) {
-            const uint32_t ut = static_cast<uint32_t>(t);
-            const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
-            const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
-            k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim;
-            ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
-            v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim;
-            vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
-        } else {
-            const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
-            k_row_ptr = k_cache + row_idx * head_dim;
-            ks_ptr = k_scales + row_idx * 4u;
-            v_row_ptr = v_cache + row_idx * head_dim;
-            vs_ptr = v_scales + row_idx * 4u;
-        }
-        const float k_sc = f16_to_f32(ks_ptr[grp]);
-        const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
-        const int32_t k0 = kb.x;
-        const int32_t k1 = kb.y;
         float dot = 0.0f;
-        dot = fmaf(q0.x, static_cast<float>(static_cast<int8_t>(k0 & 0xFF)), dot);
-        dot = fmaf(q0.y, static_cast<float>(static_cast<int8_t>((k0 >> 8) & 0xFF)), dot);
-        dot = fmaf(q0.z, static_cast<float>(static_cast<int8_t>((k0 >> 16) & 0xFF)), dot);
-        dot = fmaf(q0.w, static_cast<float>(static_cast<int8_t>((k0 >> 24) & 0xFF)), dot);
-        dot = fmaf(q1.x, static_cast<float>(static_cast<int8_t>(k1 & 0xFF)), dot);
-        dot = fmaf(q1.y, static_cast<float>(static_cast<int8_t>((k1 >> 8) & 0xFF)), dot);
-        dot = fmaf(q1.z, static_cast<float>(static_cast<int8_t>((k1 >> 16) & 0xFF)), dot);
-        dot = fmaf(q1.w, static_cast<float>(static_cast<int8_t>((k1 >> 24) & 0xFF)), dot);
-        dot *= k_sc;
+        float k_sc = 0.0f;
+        float v_sc_base = 0.0f;
+        float fv0, fv1, fv2, fv3, fv4, fv5, fv6, fv7;
+        if (kv.q4_kv) {
+            const uint8_t* k_row_ptr;
+            const uint16_t* ks_ptr;
+            const uint8_t* v_row_ptr;
+            const uint16_t* vs_ptr;
+            const uint32_t half_dim = head_dim >> 1;
+            if (kv.pages != nullptr) {
+                const uint32_t ut = static_cast<uint32_t>(t);
+                const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+                const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+                k_row_ptr = pg + QsaKvView::kQ4KDataOff + row_idx * half_dim;
+                ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u;
+                v_row_ptr = pg + QsaKvView::kQ4VDataOff + row_idx * half_dim;
+                vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u;
+            } else {
+                const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+                k_row_ptr = reinterpret_cast<const uint8_t*>(k_cache) + row_idx * half_dim;
+                ks_ptr = k_scales + row_idx * 8u;
+                v_row_ptr = reinterpret_cast<const uint8_t*>(v_cache) + row_idx * half_dim;
+                vs_ptr = v_scales + row_idx * 8u;
+            }
+            const uint32_t grp4 = d0 >> 5;
+            k_sc = f16_to_f32(ks_ptr[grp4]);
+            const uint32_t pk = reinterpret_cast<const uint32_t*>(k_row_ptr)[lane];
+            dot = fmaf(q0.x, decode_i4_nib(pk, 0u), dot);
+            dot = fmaf(q0.y, decode_i4_nib(pk, 4u), dot);
+            dot = fmaf(q0.z, decode_i4_nib(pk, 8u), dot);
+            dot = fmaf(q0.w, decode_i4_nib(pk, 12u), dot);
+            dot = fmaf(q1.x, decode_i4_nib(pk, 16u), dot);
+            dot = fmaf(q1.y, decode_i4_nib(pk, 20u), dot);
+            dot = fmaf(q1.z, decode_i4_nib(pk, 24u), dot);
+            dot = fmaf(q1.w, decode_i4_nib(pk, 28u), dot);
+            dot *= k_sc;
+            v_sc_base = f16_to_f32(vs_ptr[grp4]);
+            const uint32_t pv = reinterpret_cast<const uint32_t*>(v_row_ptr)[lane];
+            fv0 = decode_i4_nib(pv, 0u);
+            fv1 = decode_i4_nib(pv, 4u);
+            fv2 = decode_i4_nib(pv, 8u);
+            fv3 = decode_i4_nib(pv, 12u);
+            fv4 = decode_i4_nib(pv, 16u);
+            fv5 = decode_i4_nib(pv, 20u);
+            fv6 = decode_i4_nib(pv, 24u);
+            fv7 = decode_i4_nib(pv, 28u);
+        } else {
+            const int8_t* k_row_ptr;
+            const uint16_t* ks_ptr;
+            const int8_t* v_row_ptr;
+            const uint16_t* vs_ptr;
+            if (kv.pages != nullptr) {
+                const uint32_t ut = static_cast<uint32_t>(t);
+                const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+                const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+                k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim;
+                ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
+                v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim;
+                vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
+            } else {
+                const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+                k_row_ptr = k_cache + row_idx * head_dim;
+                ks_ptr = k_scales + row_idx * 4u;
+                v_row_ptr = v_cache + row_idx * head_dim;
+                vs_ptr = v_scales + row_idx * 4u;
+            }
+            k_sc = f16_to_f32(ks_ptr[grp]);
+            const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
+            const int32_t k0 = kb.x;
+            const int32_t k1 = kb.y;
+            dot = fmaf(q0.x, static_cast<float>(static_cast<int8_t>(k0 & 0xFF)), dot);
+            dot = fmaf(q0.y, static_cast<float>(static_cast<int8_t>((k0 >> 8) & 0xFF)), dot);
+            dot = fmaf(q0.z, static_cast<float>(static_cast<int8_t>((k0 >> 16) & 0xFF)), dot);
+            dot = fmaf(q0.w, static_cast<float>(static_cast<int8_t>((k0 >> 24) & 0xFF)), dot);
+            dot = fmaf(q1.x, static_cast<float>(static_cast<int8_t>(k1 & 0xFF)), dot);
+            dot = fmaf(q1.y, static_cast<float>(static_cast<int8_t>((k1 >> 8) & 0xFF)), dot);
+            dot = fmaf(q1.z, static_cast<float>(static_cast<int8_t>((k1 >> 16) & 0xFF)), dot);
+            dot = fmaf(q1.w, static_cast<float>(static_cast<int8_t>((k1 >> 24) & 0xFF)), dot);
+            dot *= k_sc;
+            v_sc_base = f16_to_f32(vs_ptr[grp]);
+            const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
+            const int32_t v0 = vb.x;
+            const int32_t v1 = vb.y;
+            fv0 = static_cast<float>(static_cast<int8_t>(v0 & 0xFF));
+            fv1 = static_cast<float>(static_cast<int8_t>((v0 >> 8) & 0xFF));
+            fv2 = static_cast<float>(static_cast<int8_t>((v0 >> 16) & 0xFF));
+            fv3 = static_cast<float>(static_cast<int8_t>((v0 >> 24) & 0xFF));
+            fv4 = static_cast<float>(static_cast<int8_t>(v1 & 0xFF));
+            fv5 = static_cast<float>(static_cast<int8_t>((v1 >> 8) & 0xFF));
+            fv6 = static_cast<float>(static_cast<int8_t>((v1 >> 16) & 0xFF));
+            fv7 = static_cast<float>(static_cast<int8_t>((v1 >> 24) & 0xFF));
+        }
 
         const float score = warp_sum(dot) * inv_sqrt_d;
         const float new_max = fmaxf(m_max, score);
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
-
-        const float v_sc = f16_to_f32(vs_ptr[grp]) * exp_cur;
-        const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
-        const int32_t v0 = vb.x;
-        const int32_t v1 = vb.y;
-        o0 = fmaf(static_cast<float>(static_cast<int8_t>(v0 & 0xFF)), v_sc, o0 * exp_old);
-        o1 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 8) & 0xFF)), v_sc, o1 * exp_old);
-        o2 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 16) & 0xFF)), v_sc, o2 * exp_old);
-        o3 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 24) & 0xFF)), v_sc, o3 * exp_old);
-        o4 = fmaf(static_cast<float>(static_cast<int8_t>(v1 & 0xFF)), v_sc, o4 * exp_old);
-        o5 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 8) & 0xFF)), v_sc, o5 * exp_old);
-        o6 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 16) & 0xFF)), v_sc, o6 * exp_old);
-        o7 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 24) & 0xFF)), v_sc, o7 * exp_old);
+        const float v_sc = v_sc_base * exp_cur;
+        o0 = fmaf(fv0, v_sc, o0 * exp_old);
+        o1 = fmaf(fv1, v_sc, o1 * exp_old);
+        o2 = fmaf(fv2, v_sc, o2 * exp_old);
+        o3 = fmaf(fv3, v_sc, o3 * exp_old);
+        o4 = fmaf(fv4, v_sc, o4 * exp_old);
+        o5 = fmaf(fv5, v_sc, o5 * exp_old);
+        o6 = fmaf(fv6, v_sc, o6 * exp_old);
+        o7 = fmaf(fv7, v_sc, o7 * exp_old);
         l_sum = l_sum * exp_old + exp_cur;
         m_max = new_max;
     }
@@ -3253,6 +3821,726 @@ __global__ void qsa_gqa_decode_i8_gated_merge2_kernel(const float* __restrict__ 
     const float g_l = l0 * w0 + l1 * w1;
     const float g_o = s0[2u + tid] * w0 + s1[2u + tid] * w1;
     const float attn_d = (g_l > 0.0f) ? (g_o / g_l) : 0.0f;
+    const float* q_full = q_full_all + static_cast<size_t>(step) * h_q * 2u * head_dim;
+    const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid];
+    out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
+}
+
+// Unified Sparse + Dense Split-KV Tensor-Core Attention for Sign-Magnitude Group-32 INT4 KV!
+// Unpacks 4 INT4 nibbles -> 4 FP8-E4M3 bytes in 6 instructions via __byte_perm (int4x4_to_fp8x4).
+// Uses native mma.sync.m16n8k32.e4m3 on sm_89+/sm_120a/sm_121a and mma.sync.m16n8k16.f16 fallback on sm_86.
+// Grid: dim3(h_kv=2, n_splits<=16, batch), Block: 128 (4 warps x 64 dims/warp = 2 Group-32 scales/warp).
+__global__ void __launch_bounds__(128, 3)
+qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
+                                const int8_t* __restrict__ k_cache,
+                                const uint16_t* __restrict__ k_scales,
+                                const int8_t* __restrict__ v_cache,
+                                const uint16_t* __restrict__ v_scales,
+                                float* __restrict__ split_scratch,
+                                int32_t base_pos,
+                                uint32_t h_q,
+                                uint32_t h_kv,
+                                const int32_t* __restrict__ selected_cells_batch,
+                                int32_t budget,
+                                int32_t n_cells_override,
+                                QsaKvView kv,
+                                uint32_t branch_split) {
+    union QsaI4TcSmem {
+        alignas(16) uint8_t s_q_init[8][256];      //  2,048 B
+        struct {
+            alignas(16) uint8_t s_k[32][264];      //  8,448 B
+            alignas(16) uint8_t s_vt[4][64][36];   //  9,216 B
+            alignas(16) float s_sp[4][8][33];      //  4,224 B
+            alignas(16) float s_al[8];             //     32 B
+            alignas(16) float s_ksc4[32][8];       //  1,024 B
+            alignas(16) float s_vsc4[32][8];       //  1,024 B
+        } kv;                                      // 23,968 B
+        alignas(16) float s_out[8][256];           //  8,192 B
+    };
+    static_assert(sizeof(QsaI4TcSmem) <= 25600u, "QsaI4TcSmem must fit well within 48 KiB");
+    __shared__ QsaI4TcSmem sm;
+    __shared__ float s_qsc[8];
+
+    const uint32_t kvh = blockIdx.x;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t n_splits = gridDim.y;
+    const uint32_t step = blockIdx.z;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t d_grp = tid >> 5;   // 0..3 (64 dims each = 2 group-32 scales)
+    const uint32_t lane = tid & 31u;
+    const uint32_t grp = lane >> 2;    // 0..7 (GQA head)
+    const uint32_t t4 = lane & 3u;
+    const uint32_t qh = kvh * 8u + grp;
+
+    const bool is_b = (branch_split > 0u && step >= branch_split);
+    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
+                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const bool use_sparse = (n_cells_override > 0)
+                                ? (selected_cells_batch != nullptr)
+                                : (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
+    const int32_t* sel = use_sparse
+                             ? ((n_cells_override > 0)
+                                    ? selected_cells_batch
+                                    : (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)))
+                             : nullptr;
+    const int32_t total_tail =
+        is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t n_cells =
+        (n_cells_override > 0) ? n_cells_override : (use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len);
+
+    const int32_t per_sp = (n_cells + static_cast<int32_t>(n_splits) - 1) / static_cast<int32_t>(n_splits);
+    const int32_t idx_lo = static_cast<int32_t>(sp) * per_sp;
+    const int32_t idx_hi = (idx_lo < n_cells) ? min(n_cells, idx_lo + per_sp) : idx_lo;
+    const int32_t n_toks = idx_hi - idx_lo;
+
+    if (n_toks <= 0) {
+        if (tid < 8u) {
+            const uint32_t qh_w = kvh * 8u + tid;
+            float* dst = split_scratch + ((static_cast<size_t>(step) * h_q + qh_w) * n_splits + sp) * 258u;
+            dst[0] = -FLT_MAX;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    // 0. Quantize all 8 GQA Q heads for this (step, kvh) to FP8-E4M3.
+    for (uint32_t h_loc = d_grp; h_loc < 8u; h_loc += 4u) {
+        const uint32_t h_abs = kvh * 8u + h_loc;
+        const float* qp = q_all + (static_cast<size_t>(step) * h_q + h_abs) * 256u + lane * 8u;
+        const float4 q0 = *reinterpret_cast<const float4*>(qp);
+        const float4 q1 = *reinterpret_cast<const float4*>(qp + 4u);
+        float qm = fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w)));
+        qm = fmaxf(qm, fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
+        qm = warp_max(qm);
+        const float qsc = fmaxf(qm * (1.0f / 448.0f), 1e-12f);
+        const float inv = 1.0f / qsc;
+        const uint16_t p0 = f32x2_to_fp8x2_u16(q0.x * inv, q0.y * inv);
+        const uint16_t p1 = f32x2_to_fp8x2_u16(q0.z * inv, q0.w * inv);
+        const uint16_t p2 = f32x2_to_fp8x2_u16(q1.x * inv, q1.y * inv);
+        const uint16_t p3 = f32x2_to_fp8x2_u16(q1.z * inv, q1.w * inv);
+        *reinterpret_cast<uint2*>(&sm.s_q_init[h_loc][lane * 8u]) =
+            make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                       static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+        if (lane == 0u) s_qsc[h_loc] = qsc;
+    }
+    __syncthreads();
+
+    constexpr float kAttnScale = 0.0625f;  // 1 / sqrt(256)
+    const float qsc = s_qsc[grp] * kAttnScale;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t qa[2][2];
+#pragma unroll
+    for (uint32_t ki = 0u; ki < 2u; ++ki) {
+        const uint32_t ko = d_grp * 64u + ki * 32u;
+        qa[ki][0] = *reinterpret_cast<const uint32_t*>(&sm.s_q_init[grp][ko + t4 * 4u]);
+        qa[ki][1] = *reinterpret_cast<const uint32_t*>(&sm.s_q_init[grp][ko + 16u + t4 * 4u]);
+    }
+#else
+    uint32_t qa16[4][2];
+#pragma unroll
+    for (uint32_t ki = 0u; ki < 4u; ++ki) {
+        const uint32_t ko = d_grp * 64u + ki * 16u;
+        qa16[ki][0] = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q_init[grp][ko + t4 * 2u]));
+        qa16[ki][1] = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q_init[grp][ko + 8u + t4 * 2u]));
+    }
+#endif
+    __syncthreads();  // sm.s_q_init is dead -> reuse as sm.kv!
+
+    float m_cur = -1e30f;
+    float l_cur = 0.0f;
+    float o[8][2];
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        o[dt][0] = 0.0f;
+        o[dt][1] = 0.0f;
+    }
+
+    const uint32_t d_w4 = lane >> 3;         // 0..3 (64 dims each)
+    const uint32_t d_loc0 = (lane & 7u) * 8u;
+
+    // 1. CTA-uniform loop over 32-token KV tiles.
+    for (int32_t off = 0; off < n_toks; off += 32) {
+        const int32_t n_t = min(32, n_toks - off);
+#pragma unroll
+        for (int32_t step_l = 0; step_l < 8; ++step_l) {
+            const int32_t t_loc = static_cast<int32_t>(d_grp) + step_l * 4;
+            if (t_loc < n_t) {
+                const int32_t idx = idx_lo + off + t_loc;
+                const int32_t t = (sel != nullptr) ? sel[idx]
+                                  : ((is_b && idx > base_pos)
+                                         ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1))
+                                         : idx);
+                const uint8_t* k_row_ptr;
+                const uint16_t* ks_ptr;
+                const uint8_t* v_row_ptr;
+                const uint16_t* vs_ptr;
+                if (kv.pages != nullptr) {
+                    const uint32_t ut = static_cast<uint32_t>(t);
+                    const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+                    const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kvh;
+                    k_row_ptr = pg + QsaKvView::kQ4KDataOff + row_idx * 128u;
+                    ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u;
+                    v_row_ptr = pg + QsaKvView::kQ4VDataOff + row_idx * 128u;
+                    vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u;
+                } else {
+                    const size_t row_idx = static_cast<size_t>(t) * h_kv + kvh;
+                    k_row_ptr = reinterpret_cast<const uint8_t*>(k_cache) + row_idx * 128u;
+                    ks_ptr = k_scales + row_idx * 8u;
+                    v_row_ptr = reinterpret_cast<const uint8_t*>(v_cache) + row_idx * 128u;
+                    vs_ptr = v_scales + row_idx * 8u;
+                }
+                const uint32_t pk = reinterpret_cast<const uint32_t*>(k_row_ptr)[lane];
+                *reinterpret_cast<uint2*>(&sm.kv.s_k[t_loc][lane * 8u]) =
+                    make_uint2(int4x4_to_fp8x4(pk & 0xFFFFu), int4x4_to_fp8x4(pk >> 16));
+                const uint32_t pv = reinterpret_cast<const uint32_t*>(v_row_ptr)[lane];
+                uint32_t v2[2] = {int4x4_to_fp8x4(pv & 0xFFFFu), int4x4_to_fp8x4(pv >> 16)};
+                const uint8_t* vb = reinterpret_cast<const uint8_t*>(v2);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    sm.kv.s_vt[d_w4][d_loc0 + j][t_loc] = vb[j];
+                }
+                if (lane < 8u) {
+                    sm.kv.s_ksc4[t_loc][lane] = f16_to_f32(ks_ptr[lane]);
+                    sm.kv.s_vsc4[t_loc][lane] = f16_to_f32(vs_ptr[lane]);
+                }
+            } else {
+                *reinterpret_cast<uint2*>(&sm.kv.s_k[t_loc][lane * 8u]) = make_uint2(0u, 0u);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    sm.kv.s_vt[d_w4][d_loc0 + j][t_loc] = 0u;
+                }
+                if (lane < 8u) {
+                    sm.kv.s_ksc4[t_loc][lane] = 0.0f;
+                    sm.kv.s_vsc4[t_loc][lane] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // QK^T via Tensor Cores (each ki = 32 dims = 1 exact Group-32 scale).
+        float ps[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+#pragma unroll
+        for (uint32_t ki = 0u; ki < 2u; ++ki) {
+            const uint32_t ko = d_grp * 64u + ki * 32u;
+            const uint32_t g = d_grp * 2u + ki;
+#pragma unroll
+            for (uint32_t nb = 0u; nb < 4u; ++nb) {
+                const uint32_t kr = nb * 8u + grp;
+                const uint32_t c0 = nb * 8u + t4 * 2u;
+                const uint32_t c1 = c0 + 1u;
+                float t0 = 0.0f, t1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_k[kr][ko + t4 * 4u]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_k[kr][ko + 16u + t4 * 4u]);
+                mma_m16n8k32_fp8(t0, t1, d2, d3, qa[ki][0], 0u, qa[ki][1], 0u, b0, b1);
+#else
+#pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t ks = ko + sub * 16u;
+                    const uint32_t b0 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.kv.s_k[kr][ks + t4 * 2u]));
+                    const uint32_t b1 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.kv.s_k[kr][ks + 8u + t4 * 2u]));
+                    mma_m16n8k16_f16(t0, t1, d2, d3, qa16[ki * 2u + sub][0], 0u, qa16[ki * 2u + sub][1], 0u, b0, b1);
+                }
+#endif
+                ps[nb][0] = fmaf(t0, sm.kv.s_ksc4[c0][g], ps[nb][0]);
+                ps[nb][1] = fmaf(t1, sm.kv.s_ksc4[c1][g], ps[nb][1]);
+            }
+        }
+#pragma unroll
+        for (uint32_t nb = 0u; nb < 4u; ++nb) {
+            const uint32_t c0 = nb * 8u + t4 * 2u;
+            sm.kv.s_sp[d_grp][grp][c0 + 0u] = ps[nb][0];
+            sm.kv.s_sp[d_grp][grp][c0 + 1u] = ps[nb][1];
+        }
+        __syncthreads();
+
+        // Online softmax on warp 0 (d_grp == 0 is warp-uniform; all 32 lanes participate in shuffles).
+        if (d_grp == 0u) {
+            float sv[4][2];
+            float rmax = -1e30f;
+#pragma unroll
+            for (uint32_t nb = 0u; nb < 4u; ++nb) {
+                const uint32_t c0 = nb * 8u + t4 * 2u;
+                const uint32_t c1 = c0 + 1u;
+                const float s0 = (sm.kv.s_sp[0][grp][c0] + sm.kv.s_sp[1][grp][c0] +
+                                  sm.kv.s_sp[2][grp][c0] + sm.kv.s_sp[3][grp][c0]) * qsc;
+                const float s1 = (sm.kv.s_sp[0][grp][c1] + sm.kv.s_sp[1][grp][c1] +
+                                  sm.kv.s_sp[2][grp][c1] + sm.kv.s_sp[3][grp][c1]) * qsc;
+                sv[nb][0] = (static_cast<int32_t>(c0) < n_t) ? s0 : -1e30f;
+                sv[nb][1] = (static_cast<int32_t>(c1) < n_t) ? s1 : -1e30f;
+                rmax = fmaxf(rmax, fmaxf(sv[nb][0], sv[nb][1]));
+            }
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
+            const bool has = (rmax > -1e29f);
+            const float nm = has ? fmaxf(m_cur, rmax) : m_cur;
+            const float alpha = has ? ((l_cur > 0.0f) ? __expf(m_cur - nm) : 0.0f) : 1.0f;
+            float rsum = 0.0f;
+#pragma unroll
+            for (uint32_t nb = 0u; nb < 4u; ++nb) {
+                const uint32_t c0 = nb * 8u + t4 * 2u;
+                const uint32_t c1 = c0 + 1u;
+                const float e0 = (has && static_cast<int32_t>(c0) < n_t) ? __expf(sv[nb][0] - nm) : 0.0f;
+                const float e1 = (has && static_cast<int32_t>(c1) < n_t) ? __expf(sv[nb][1] - nm) : 0.0f;
+                rsum += e0 + e1;
+                sm.kv.s_sp[0][grp][c0] = e0;
+                sm.kv.s_sp[0][grp][c1] = e1;
+            }
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 1);
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 2);
+            if (has) {
+                l_cur = fmaf(l_cur, alpha, rsum);
+                m_cur = nm;
+            }
+            if (t4 == 0u) sm.kv.s_al[grp] = alpha;
+        }
+        __syncthreads();
+
+        // PV via Tensor Cores (2 Group-32 V groups per warp = 64 output dims).
+        const float alpha = sm.kv.s_al[grp];
+#pragma unroll
+        for (uint32_t g2 = 0u; g2 < 2u; ++g2) {
+            const uint32_t g = d_grp * 2u + g2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+            const uint32_t k0 = t4 * 4u;
+            const uint32_t k1 = 16u + t4 * 4u;
+            float p0[4], p1[4];
+            float pmax = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                p0[j] = sm.kv.s_sp[0][grp][k0 + j] * sm.kv.s_vsc4[k0 + j][g];
+                p1[j] = sm.kv.s_sp[0][grp][k1 + j] * sm.kv.s_vsc4[k1 + j][g];
+                pmax = fmaxf(pmax, fmaxf(p0[j], p1[j]));
+            }
+            pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, 1));
+            pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, 2));
+            const float psc = fmaxf(pmax * (1.0f / 448.0f), 1e-12f);
+            const float inv_p = (pmax > 0.0f) ? (1.0f / psc) : 0.0f;
+            const uint32_t pa0 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(p0[0] * inv_p, p0[1] * inv_p)) |
+                                 (static_cast<uint32_t>(f32x2_to_fp8x2_u16(p0[2] * inv_p, p0[3] * inv_p)) << 16);
+            const uint32_t pa2 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(p1[0] * inv_p, p1[1] * inv_p)) |
+                                 (static_cast<uint32_t>(f32x2_to_fp8x2_u16(p1[2] * inv_p, p1[3] * inv_p)) << 16);
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                const uint32_t dt = g2 * 4u + sub;
+                const uint32_t dv = dt * 8u + grp;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][t4 * 4u]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][16u + t4 * 4u]);
+                float t0 = 0.0f, t1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                mma_m16n8k32_fp8(t0, t1, d2, d3, pa0, 0u, pa2, 0u, b0, b1);
+                o[dt][0] = fmaf(t0, psc, o[dt][0] * alpha);
+                o[dt][1] = fmaf(t1, psc, o[dt][1] * alpha);
+            }
+#else
+            float pv_f[2][4];
+            float pmax = 0.0f;
+#pragma unroll
+            for (uint32_t sk = 0u; sk < 2u; ++sk) {
+                const uint32_t ka = sk * 16u + t4 * 2u;
+                const uint32_t kb = sk * 16u + 8u + t4 * 2u;
+                pv_f[sk][0] = sm.kv.s_sp[0][grp][ka + 0u] * sm.kv.s_vsc4[ka + 0u][g];
+                pv_f[sk][1] = sm.kv.s_sp[0][grp][ka + 1u] * sm.kv.s_vsc4[ka + 1u][g];
+                pv_f[sk][2] = sm.kv.s_sp[0][grp][kb + 0u] * sm.kv.s_vsc4[kb + 0u][g];
+                pv_f[sk][3] = sm.kv.s_sp[0][grp][kb + 1u] * sm.kv.s_vsc4[kb + 1u][g];
+                pmax = fmaxf(pmax, fmaxf(fmaxf(pv_f[sk][0], pv_f[sk][1]), fmaxf(pv_f[sk][2], pv_f[sk][3])));
+            }
+            pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, 1));
+            pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, 2));
+            const float psc = fmaxf(pmax * (1.0f / 256.0f), 1e-12f);
+            const float inv_p = (pmax > 0.0f) ? (1.0f / psc) : 0.0f;
+            uint32_t pa16[2][2];
+#pragma unroll
+            for (uint32_t sk = 0u; sk < 2u; ++sk) {
+                pa16[sk][0] = pack_f32x2_f16x2_u32(pv_f[sk][0] * inv_p, pv_f[sk][1] * inv_p);
+                pa16[sk][1] = pack_f32x2_f16x2_u32(pv_f[sk][2] * inv_p, pv_f[sk][3] * inv_p);
+            }
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                const uint32_t dt = g2 * 4u + sub;
+                const uint32_t dv = dt * 8u + grp;
+                float t0 = 0.0f, t1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+                for (uint32_t sk = 0u; sk < 2u; ++sk) {
+                    const uint32_t ka = sk * 16u + t4 * 2u;
+                    const uint32_t kb = sk * 16u + 8u + t4 * 2u;
+                    const uint32_t b0 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.kv.s_vt[d_grp][dv][ka]));
+                    const uint32_t b1 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.kv.s_vt[d_grp][dv][kb]));
+                    mma_m16n8k16_f16(t0, t1, d2, d3, pa16[sk][0], 0u, pa16[sk][1], 0u, b0, b1);
+                }
+                o[dt][0] = fmaf(t0, psc, o[dt][0] * alpha);
+                o[dt][1] = fmaf(t1, psc, o[dt][1] * alpha);
+            }
+#endif
+        }
+        __syncthreads();
+    }
+
+    // 2. Write split partial (m, l, o[256]) to split_scratch with 100% coalesced 128B warp stores.
+    if (d_grp == 0u && t4 == 0u) {
+        float* dst = split_scratch + ((static_cast<size_t>(step) * h_q + qh) * n_splits + sp) * 258u;
+        dst[0] = m_cur;
+        dst[1] = l_cur;
+    }
+    __syncthreads();  // sm.kv is dead -> reuse as sm.s_out[8][256]!
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        const uint32_t d0 = d_grp * 64u + dt * 8u + t4 * 2u;
+        sm.s_out[grp][d0 + 0u] = o[dt][0];
+        sm.s_out[grp][d0 + 1u] = o[dt][1];
+    }
+    __syncthreads();
+    for (uint32_t h_loc = d_grp; h_loc < 8u; h_loc += 4u) {
+        const uint32_t h_abs = kvh * 8u + h_loc;
+        float* dst = split_scratch + ((static_cast<size_t>(step) * h_q + h_abs) * n_splits + sp) * 258u + 2u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            dst[j * 32u + lane] = sm.s_out[h_loc][j * 32u + lane];
+        }
+    }
+}
+
+// Unified Sparse + Dense Split-KV FP16 Tensor-Core Attention for lossless Group-64 INT8 KV!
+// Works identically on sm_86, sm_89, sm_120a, and sm_121a (int8 [-127..127] -> FP16 is 100% lossless!).
+// Each warp owns 64 dims = exactly ONE INT8 scale group -> 21.4 KiB SMEM, 0 spills, up to 16 splits!
+__global__ void __launch_bounds__(128, 3)
+qsa_sparse_splitkv_i8_tc_kernel(const float* __restrict__ q_all,
+                                const int8_t* __restrict__ k_cache,
+                                const uint16_t* __restrict__ k_scales,
+                                const int8_t* __restrict__ v_cache,
+                                const uint16_t* __restrict__ v_scales,
+                                float* __restrict__ split_scratch,
+                                int32_t base_pos,
+                                uint32_t h_q,
+                                uint32_t h_kv,
+                                const int32_t* __restrict__ selected_cells_batch,
+                                int32_t budget,
+                                int32_t n_cells_override,
+                                QsaKvView kv,
+                                uint32_t branch_split) {
+    union QsaI8TcSmem {
+        alignas(16) uint16_t s_q_init[8][256];      //  4,096 B (__half)
+        struct {
+            alignas(16) uint16_t s_k[16][264];      //  8,448 B (__half, 16-byte aligned rows)
+            alignas(16) uint16_t s_vt[4][64][20];   // 10,240 B (__half, 4-byte aligned rows)
+            alignas(16) float s_sp[4][8][17];       //  2,176 B
+            alignas(16) float s_al[8];              //     32 B
+            alignas(16) float s_ksc[16][4];         //    256 B
+            alignas(16) float s_vsc[16][4];         //    256 B
+        } kv;                                       // 21,408 B
+        alignas(16) float s_out[8][256];            //  8,192 B
+    };
+    static_assert(sizeof(QsaI8TcSmem) <= 24576u, "QsaI8TcSmem must fit well within 48 KiB");
+    __shared__ QsaI8TcSmem sm;
+    __shared__ float s_qsc[8];
+
+    const uint32_t kvh = blockIdx.x;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t n_splits = gridDim.y;
+    const uint32_t step = blockIdx.z;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t d_grp = tid >> 5;   // 0..3 (64 dims each = 1 exact INT8 group-64!)
+    const uint32_t lane = tid & 31u;
+    const uint32_t grp = lane >> 2;    // 0..7 (GQA head)
+    const uint32_t t4 = lane & 3u;
+    const uint32_t qh = kvh * 8u + grp;
+
+    const bool is_b = (branch_split > 0u && step >= branch_split);
+    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
+                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const bool use_sparse = (n_cells_override > 0)
+                                ? (selected_cells_batch != nullptr)
+                                : (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
+    const int32_t* sel = use_sparse
+                             ? ((n_cells_override > 0)
+                                    ? selected_cells_batch
+                                    : (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)))
+                             : nullptr;
+    const int32_t total_tail =
+        is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t n_cells =
+        (n_cells_override > 0) ? n_cells_override : (use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len);
+
+    const int32_t per_sp = (n_cells + static_cast<int32_t>(n_splits) - 1) / static_cast<int32_t>(n_splits);
+    const int32_t idx_lo = static_cast<int32_t>(sp) * per_sp;
+    const int32_t idx_hi = (idx_lo < n_cells) ? min(n_cells, idx_lo + per_sp) : idx_lo;
+    const int32_t n_toks = idx_hi - idx_lo;
+
+    if (n_toks <= 0) {
+        if (tid < 8u) {
+            const uint32_t qh_w = kvh * 8u + tid;
+            float* dst = split_scratch + ((static_cast<size_t>(step) * h_q + qh_w) * n_splits + sp) * 258u;
+            dst[0] = -FLT_MAX;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    // 0. Normalize and convert all 8 GQA Q heads to FP16 (immune to FP16 overflow/underflow).
+    for (uint32_t h_loc = d_grp; h_loc < 8u; h_loc += 4u) {
+        const uint32_t h_abs = kvh * 8u + h_loc;
+        const float* qp = q_all + (static_cast<size_t>(step) * h_q + h_abs) * 256u + lane * 8u;
+        const float4 q0 = *reinterpret_cast<const float4*>(qp);
+        const float4 q1 = *reinterpret_cast<const float4*>(qp + 4u);
+        float qm = fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w)));
+        qm = fmaxf(qm, fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
+        qm = warp_max(qm);
+        const float qsc = fmaxf(qm * (1.0f / 256.0f), 1e-12f);
+        const float inv = 1.0f / qsc;
+        uint4 out4;
+        out4.x = pack_f32x2_f16x2_u32(q0.x * inv, q0.y * inv);
+        out4.y = pack_f32x2_f16x2_u32(q0.z * inv, q0.w * inv);
+        out4.z = pack_f32x2_f16x2_u32(q1.x * inv, q1.y * inv);
+        out4.w = pack_f32x2_f16x2_u32(q1.z * inv, q1.w * inv);
+        *reinterpret_cast<uint4*>(&sm.s_q_init[h_loc][lane * 8u]) = out4;
+        if (lane == 0u) s_qsc[h_loc] = qsc;
+    }
+    __syncthreads();
+
+    constexpr float kAttnScale = 0.0625f;  // 1 / sqrt(256)
+    const float qsc = s_qsc[grp] * kAttnScale;
+
+    uint32_t qa16[4][2];
+#pragma unroll
+    for (uint32_t ki = 0u; ki < 4u; ++ki) {
+        const uint32_t ko = d_grp * 64u + ki * 16u;
+        qa16[ki][0] = *reinterpret_cast<const uint32_t*>(&sm.s_q_init[grp][ko + t4 * 2u]);
+        qa16[ki][1] = *reinterpret_cast<const uint32_t*>(&sm.s_q_init[grp][ko + 8u + t4 * 2u]);
+    }
+    __syncthreads();  // sm.s_q_init is dead -> reuse as sm.kv!
+
+    float m_cur = -1e30f;
+    float l_cur = 0.0f;
+    float o[8][2];
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        o[dt][0] = 0.0f;
+        o[dt][1] = 0.0f;
+    }
+
+    const uint32_t d_w4 = lane >> 3;
+    const uint32_t d_loc0 = (lane & 7u) * 8u;
+
+    // 1. CTA-uniform loop over 16-token KV tiles.
+    for (int32_t off = 0; off < n_toks; off += 16) {
+        const int32_t n_t = min(16, n_toks - off);
+#pragma unroll
+        for (int32_t step_l = 0; step_l < 4; ++step_l) {
+            const int32_t t_loc = static_cast<int32_t>(d_grp) + step_l * 4;
+            if (t_loc < n_t) {
+                const int32_t idx = idx_lo + off + t_loc;
+                const int32_t t = (sel != nullptr) ? sel[idx]
+                                  : ((is_b && idx > base_pos)
+                                         ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1))
+                                         : idx);
+                const int8_t* k_row_ptr;
+                const uint16_t* ks_ptr;
+                const int8_t* v_row_ptr;
+                const uint16_t* vs_ptr;
+                if (kv.pages != nullptr) {
+                    const uint32_t ut = static_cast<uint32_t>(t);
+                    const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+                    const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kvh;
+                    k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * 256u;
+                    ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
+                    v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * 256u;
+                    vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
+                } else {
+                    const size_t row_idx = static_cast<size_t>(t) * h_kv + kvh;
+                    k_row_ptr = k_cache + row_idx * 256u;
+                    ks_ptr = k_scales + row_idx * 4u;
+                    v_row_ptr = v_cache + row_idx * 256u;
+                    vs_ptr = v_scales + row_idx * 4u;
+                }
+                const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + lane * 8u);
+                uint4 kh4;
+                kh4.x = pack_f32x2_f16x2_u32(static_cast<float>(static_cast<int8_t>(kb.x & 0xFF)),
+                                             static_cast<float>(static_cast<int8_t>((kb.x >> 8) & 0xFF)));
+                kh4.y = pack_f32x2_f16x2_u32(static_cast<float>(static_cast<int8_t>((kb.x >> 16) & 0xFF)),
+                                             static_cast<float>(static_cast<int8_t>((kb.x >> 24) & 0xFF)));
+                kh4.z = pack_f32x2_f16x2_u32(static_cast<float>(static_cast<int8_t>(kb.y & 0xFF)),
+                                             static_cast<float>(static_cast<int8_t>((kb.y >> 8) & 0xFF)));
+                kh4.w = pack_f32x2_f16x2_u32(static_cast<float>(static_cast<int8_t>((kb.y >> 16) & 0xFF)),
+                                             static_cast<float>(static_cast<int8_t>((kb.y >> 24) & 0xFF)));
+                *reinterpret_cast<uint4*>(&sm.kv.s_k[t_loc][lane * 8u]) = kh4;
+
+                const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + lane * 8u);
+                sm.kv.s_vt[d_w4][d_loc0 + 0u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>(vb.x & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 1u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>((vb.x >> 8) & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 2u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>((vb.x >> 16) & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 3u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>((vb.x >> 24) & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 4u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>(vb.y & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 5u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>((vb.y >> 8) & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 6u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>((vb.y >> 16) & 0xFF)));
+                sm.kv.s_vt[d_w4][d_loc0 + 7u][t_loc] = f32_to_f16(static_cast<float>(static_cast<int8_t>((vb.y >> 24) & 0xFF)));
+                if (lane < 4u) {
+                    sm.kv.s_ksc[t_loc][lane] = f16_to_f32(ks_ptr[lane]);
+                    sm.kv.s_vsc[t_loc][lane] = f16_to_f32(vs_ptr[lane]);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&sm.kv.s_k[t_loc][lane * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    sm.kv.s_vt[d_w4][d_loc0 + j][t_loc] = 0u;
+                }
+                if (lane < 4u) {
+                    sm.kv.s_ksc[t_loc][lane] = 0.0f;
+                    sm.kv.s_vsc[t_loc][lane] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // QK^T via FP16 Tensor Cores (all 4 K=16 steps share ONE group-64 scale s_ksc[c][d_grp]).
+#pragma unroll
+        for (uint32_t nb = 0u; nb < 2u; ++nb) {
+            const uint32_t kr = nb * 8u + grp;
+            const uint32_t c0 = nb * 8u + t4 * 2u;
+            const uint32_t c1 = c0 + 1u;
+            float t0 = 0.0f, t1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+            for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                const uint32_t ko = d_grp * 64u + ki * 16u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_k[kr][ko + t4 * 2u]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_k[kr][ko + 8u + t4 * 2u]);
+                mma_m16n8k16_f16(t0, t1, d2, d3, qa16[ki][0], 0u, qa16[ki][1], 0u, b0, b1);
+            }
+            sm.kv.s_sp[d_grp][grp][c0] = t0 * sm.kv.s_ksc[c0][d_grp];
+            sm.kv.s_sp[d_grp][grp][c1] = t1 * sm.kv.s_ksc[c1][d_grp];
+        }
+        __syncthreads();
+
+        // Online softmax on warp 0 (d_grp == 0 is warp-uniform).
+        if (d_grp == 0u) {
+            float sv[2][2];
+            float rmax = -1e30f;
+#pragma unroll
+            for (uint32_t nb = 0u; nb < 2u; ++nb) {
+                const uint32_t c0 = nb * 8u + t4 * 2u;
+                const uint32_t c1 = c0 + 1u;
+                const float s0 = (sm.kv.s_sp[0][grp][c0] + sm.kv.s_sp[1][grp][c0] +
+                                  sm.kv.s_sp[2][grp][c0] + sm.kv.s_sp[3][grp][c0]) * qsc;
+                const float s1 = (sm.kv.s_sp[0][grp][c1] + sm.kv.s_sp[1][grp][c1] +
+                                  sm.kv.s_sp[2][grp][c1] + sm.kv.s_sp[3][grp][c1]) * qsc;
+                sv[nb][0] = (static_cast<int32_t>(c0) < n_t) ? s0 : -1e30f;
+                sv[nb][1] = (static_cast<int32_t>(c1) < n_t) ? s1 : -1e30f;
+                rmax = fmaxf(rmax, fmaxf(sv[nb][0], sv[nb][1]));
+            }
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
+            const bool has = (rmax > -1e29f);
+            const float nm = has ? fmaxf(m_cur, rmax) : m_cur;
+            const float alpha = has ? ((l_cur > 0.0f) ? __expf(m_cur - nm) : 0.0f) : 1.0f;
+            float rsum = 0.0f;
+#pragma unroll
+            for (uint32_t nb = 0u; nb < 2u; ++nb) {
+                const uint32_t c0 = nb * 8u + t4 * 2u;
+                const uint32_t c1 = c0 + 1u;
+                const float e0 = (has && static_cast<int32_t>(c0) < n_t) ? __expf(sv[nb][0] - nm) : 0.0f;
+                const float e1 = (has && static_cast<int32_t>(c1) < n_t) ? __expf(sv[nb][1] - nm) : 0.0f;
+                rsum += e0 + e1;
+                sm.kv.s_sp[0][grp][c0] = e0;
+                sm.kv.s_sp[0][grp][c1] = e1;
+            }
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 1);
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 2);
+            if (has) {
+                l_cur = fmaf(l_cur, alpha, rsum);
+                m_cur = nm;
+            }
+            if (t4 == 0u) sm.kv.s_al[grp] = alpha;
+        }
+        __syncthreads();
+
+        // PV via FP16 Tensor Cores (1 Group-64 V scale per warp = 64 output dims).
+        const float alpha = sm.kv.s_al[grp];
+        const uint32_t ka = t4 * 2u;
+        const uint32_t kb = 8u + t4 * 2u;
+        const float p0 = sm.kv.s_sp[0][grp][ka + 0u] * sm.kv.s_vsc[ka + 0u][d_grp];
+        const float p1 = sm.kv.s_sp[0][grp][ka + 1u] * sm.kv.s_vsc[ka + 1u][d_grp];
+        const float p2 = sm.kv.s_sp[0][grp][kb + 0u] * sm.kv.s_vsc[kb + 0u][d_grp];
+        const float p3 = sm.kv.s_sp[0][grp][kb + 1u] * sm.kv.s_vsc[kb + 1u][d_grp];
+        float pmax = fmaxf(fmaxf(p0, p1), fmaxf(p2, p3));
+        pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, 1));
+        pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, 2));
+        const float psc = fmaxf(pmax * (1.0f / 256.0f), 1e-12f);
+        const float inv_p = (pmax > 0.0f) ? (1.0f / psc) : 0.0f;
+        const uint32_t pa0 = pack_f32x2_f16x2_u32(p0 * inv_p, p1 * inv_p);
+        const uint32_t pa2 = pack_f32x2_f16x2_u32(p2 * inv_p, p3 * inv_p);
+#pragma unroll
+        for (uint32_t dt = 0u; dt < 8u; ++dt) {
+            const uint32_t dv = dt * 8u + grp;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][ka]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][kb]);
+            float t0 = 0.0f, t1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            mma_m16n8k16_f16(t0, t1, d2, d3, pa0, 0u, pa2, 0u, b0, b1);
+            o[dt][0] = fmaf(t0, psc, o[dt][0] * alpha);
+            o[dt][1] = fmaf(t1, psc, o[dt][1] * alpha);
+        }
+        __syncthreads();
+    }
+
+    // 2. Write split partial (m, l, o[256]) to split_scratch.
+    if (d_grp == 0u && t4 == 0u) {
+        float* dst = split_scratch + ((static_cast<size_t>(step) * h_q + qh) * n_splits + sp) * 258u;
+        dst[0] = m_cur;
+        dst[1] = l_cur;
+    }
+    __syncthreads();  // sm.kv is dead -> reuse as sm.s_out[8][256]!
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        const uint32_t d0 = d_grp * 64u + dt * 8u + t4 * 2u;
+        sm.s_out[grp][d0 + 0u] = o[dt][0];
+        sm.s_out[grp][d0 + 1u] = o[dt][1];
+    }
+    __syncthreads();
+    for (uint32_t h_loc = d_grp; h_loc < 8u; h_loc += 4u) {
+        const uint32_t h_abs = kvh * 8u + h_loc;
+        float* dst = split_scratch + ((static_cast<size_t>(step) * h_q + h_abs) * n_splits + sp) * 258u + 2u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            dst[j * 32u + lane] = sm.s_out[h_loc][j * 32u + lane];
+        }
+    }
+}
+
+// Generalized Split-KV Reduce + Fused Sigmoid Gate for n_splits in [1..32] (Grid: (h_q, batch), Block: 256).
+__global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split_scratch,
+                                                 const float* __restrict__ q_full_all,
+                                                 float* __restrict__ out_all,
+                                                 uint32_t h_q,
+                                                 uint32_t head_dim,
+                                                 uint32_t n_splits) {
+    const uint32_t qh = blockIdx.x;
+    const uint32_t step = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (tid >= head_dim || n_splits == 0u || n_splits > 32u) return;
+
+    __shared__ float s_fac[32];
+    __shared__ float s_inv_gl;
+
+    const float* base = split_scratch + (static_cast<size_t>(step) * h_q + qh) * n_splits * 258u;
+    // Warp 0 only (tid < 32 is strictly warp-uniform!).
+    if (tid < 32u) {
+        const bool valid = (tid < n_splits);
+        const float m_s = valid ? base[static_cast<size_t>(tid) * 258u + 0u] : -FLT_MAX;
+        const float l_s = valid ? base[static_cast<size_t>(tid) * 258u + 1u] : 0.0f;
+        const float gm = warp_max((l_s > 0.0f) ? m_s : -FLT_MAX);
+        const float f = (valid && l_s > 0.0f) ? __expf(m_s - gm) : 0.0f;
+        s_fac[tid] = f;
+        const float gl = warp_sum(l_s * f);
+        if (tid == 0u) s_inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    }
+    __syncthreads();
+
+    float go = 0.0f;
+    for (uint32_t sp = 0u; sp < n_splits; ++sp) {
+        const float fac = s_fac[sp];
+        if (fac > 0.0f) {
+            go = fmaf(base[static_cast<size_t>(sp) * 258u + 2u + tid], fac, go);
+        }
+    }
+    const float attn_d = go * s_inv_gl;
     const float* q_full = q_full_all + static_cast<size_t>(step) * h_q * 2u * head_dim;
     const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid];
     out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
@@ -4361,6 +5649,8 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev, const float* k_in_dev, const 
                           uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
                           float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
                           int32_t rope_delta) {
+    EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
+    EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_kernel<<<h_q + 2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
@@ -4374,6 +5664,7 @@ bool qsa_indexer_append_k(const float* idx_k_raw_dev, const float* idx_k_ln_dev,
                           int32_t pos, uint32_t idx_dim, uint32_t n_rot,
                           float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
                           int32_t rope_delta) {
+    EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_k_raw_dev, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
@@ -4387,7 +5678,7 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
                         uint32_t idx_heads, uint32_t idx_dim, uint32_t n_rot,
                         float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
                         int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
-    // Stage 6B: Route single-token sparse decode through the fast tiled + radix-compact path!
+    // Stage 6B / Upgrade #5: Route single-token sparse decode through fast FP8-TC or tiled + radix-compact path!
     if (idx_heads <= 4u && idx_dim == 128u && pos + 1 > budget) {
         const uint32_t n_blocks = static_cast<uint32_t>(pos + 1) >> 2;
         return qsa_indexer_select_window(idx_q_raw_dev, idx_heads * idx_dim, idx_q_ln_dev, idx_pooled_k_dev,
@@ -4395,6 +5686,7 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
                                          idx_heads, idx_dim, n_rot, eps, rope_theta, stream, err, kv, 0u,
                                          rope_delta, mrope_pos_3d_all_dev);
     }
+    EXTENSA_ASSERT(!kv.idx_fp8);
     const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
     const uint32_t n_blocks = seq_len >> 2;
     const uint32_t tail_len = seq_len & 3u;
@@ -4418,13 +5710,52 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
     return check_launch("qsa_indexer_topk_cells", err);
 }
 
+static uint32_t choose_qsa_tc_splits(uint32_t batch, uint32_t h_q, uint32_t max_cells, uint32_t split_scratch_floats) {
+    const uint64_t per_split_floats = static_cast<uint64_t>(batch) * h_q * QsaKvView::kSplitStrideFloats;
+    if (per_split_floats == 0ull || split_scratch_floats < per_split_floats) return 0u;
+    const uint32_t max_fit = static_cast<uint32_t>(split_scratch_floats / per_split_floats);
+    uint32_t want = 1u;
+    if (batch == 1u) want = QsaKvView::kSparseSplits;        // 16 splits -> 32 CTAs on 26 SMs
+    else if (batch == 2u) want = QsaKvView::kSparseSplits;   // 16 splits -> 64 CTAs
+    else if (batch <= 4u) want = 8u;                         // 48..64 CTAs
+    else if (batch <= 8u) want = 4u;                         // 40..64 CTAs
+    else if (batch <= 16u) want = 2u;                        // 36..64 CTAs
+    else want = 1u;                                          // prefill already saturates 26 SMs
+    const uint32_t useful = std::max<uint32_t>(1u, (max_cells + 31u) / 32u);
+    const uint32_t capped = std::min<uint32_t>(std::min<uint32_t>(want, max_fit),
+                                               std::min<uint32_t>(useful, QsaKvView::kSparseSplits));
+    return std::max<uint32_t>(1u, capped);
+}
+
 bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
                              const uint16_t* k_scales_f16_dev, const int8_t* v_cache_i8_dev,
                              const uint16_t* v_scales_f16_dev, const float* q_full_dev,
                              const int32_t* selected_cells_dev, float* out_dev, int32_t n_cells,
                              uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
-                             QsaKvView kv) {
-    qsa_gqa_decode_i8_gated_kernel<<<h_q, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
+                             QsaKvView kv, float* split_scratch_dev, uint32_t split_scratch_floats) {
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (split_scratch_dev != nullptr && split_scratch_floats > 0u &&
+        head_dim == 256u && h_q == 16u && h_kv == 2u && n_cells > 0) {
+        const uint32_t n_splits = choose_qsa_tc_splits(1u, h_q, static_cast<uint32_t>(n_cells), split_scratch_floats);
+        if (n_splits >= 1u) {
+            EXTENSA_ASSERT(static_cast<uint64_t>(h_q) * n_splits * QsaKvView::kSplitStrideFloats <= split_scratch_floats);
+            if (kv.q4_kv) {
+                qsa_sparse_splitkv_i4_tc_kernel<<<dim3(h_kv, n_splits, 1u), 128u, 0, cs>>>(
+                    q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+                    split_scratch_dev, 0, h_q, h_kv, selected_cells_dev, 0, n_cells, kv, 0u);
+                if (!check_launch("qsa_sparse_splitkv_i4_tc", err)) return false;
+            } else {
+                qsa_sparse_splitkv_i8_tc_kernel<<<dim3(h_kv, n_splits, 1u), 128u, 0, cs>>>(
+                    q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+                    split_scratch_dev, 0, h_q, h_kv, selected_cells_dev, 0, n_cells, kv, 0u);
+                if (!check_launch("qsa_sparse_splitkv_i8_tc", err)) return false;
+            }
+            qsa_sparse_splitkv_reduce_kernel<<<dim3(h_q, 1u), head_dim, 0, cs>>>(
+                split_scratch_dev, q_full_dev, out_dev, h_q, head_dim, n_splits);
+            return check_launch("qsa_sparse_splitkv_reduce", err);
+        }
+    }
+    qsa_gqa_decode_i8_gated_kernel<<<h_q, head_dim, 0, cs>>>(
         q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
         q_full_dev, selected_cells_dev, out_dev, n_cells, h_q, h_kv, head_dim, kv);
     return check_launch("qsa_gqa_decode_i8_gated", err);
@@ -4439,6 +5770,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  void* stream, std::string& err, QsaKvView kv, uint32_t branch_split,
                                  int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
     if (batch == 0) return true;
+    EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
+    EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_window_kernel<<<dim3(h_q + 2u * h_kv, batch), head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
@@ -4457,6 +5790,7 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  uint32_t branch_split, float* save_k_raw_dev,
                                  int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
     if (batch == 0) return true;
+    EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_window_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
@@ -4509,6 +5843,27 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
+    if (kv.idx_fp8) {
+        EXTENSA_ASSERT(idx_heads >= 1u && idx_heads <= 4u && idx_dim == 128u && kv.pages != nullptr);
+        for (uint32_t off = 0u; off < batch; off += 8u) {
+            const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+            const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(off + b)) >> 2;
+            const uint32_t n_splits =
+                std::max<uint32_t>(1u, std::min<uint32_t>(QsaKvView::kIdxSplits, (max_blocks + 31u) >> 5));
+            qsa_indexer_score_fp8tc_window_kernel<<<n_splits, 256u, 0, cs>>>(
+                idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev,
+                block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
+                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
+                rope_delta, mrope_pos_3d_all_dev);
+            if (!check_launch("qsa_indexer_score_fp8tc_window", err)) return false;
+            qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride,
+                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                base_pos, off, budget, branch_split);
+            if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
+        }
+        return true;
+    }
     if (batch <= 16u && idx_heads <= 4u && idx_dim == 128u) {
         for (uint32_t off = 0u; off < batch; off += 8u) {
             const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -4545,9 +5900,42 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                                     const int32_t* selected_cells_batch, int32_t budget,
                                     QsaKvView kv,
                                     float* split_scratch_dev,
-                                    uint32_t branch_split) {
+                                    uint32_t branch_split,
+                                    uint32_t split_scratch_floats) {
     if (batch == 0) return true;
     auto cs = static_cast<cudaStream_t>(stream);
+    if (split_scratch_dev != nullptr && split_scratch_floats > 0u &&
+        head_dim == 256u && h_q == 16u && h_kv == 2u) {
+        const uint32_t max_seq = static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));
+        const uint32_t max_cells = (selected_cells_batch != nullptr && budget > 0)
+                                       ? std::min<uint32_t>(max_seq, static_cast<uint32_t>(budget))
+                                       : max_seq;
+        const uint32_t n_splits = choose_qsa_tc_splits(batch, h_q, max_cells, split_scratch_floats);
+        if (n_splits >= 1u) {
+            EXTENSA_ASSERT(static_cast<uint64_t>(batch) * h_q * n_splits * QsaKvView::kSplitStrideFloats <=
+                           split_scratch_floats);
+            if (kv.q4_kv) {
+                qsa_sparse_splitkv_i4_tc_kernel<<<dim3(h_kv, n_splits, batch), 128u, 0, cs>>>(
+                    q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+                    split_scratch_dev, base_pos, h_q, h_kv, selected_cells_batch, budget, 0, kv, branch_split);
+                if (!check_launch("qsa_sparse_splitkv_i4_tc", err)) return false;
+            } else {
+                qsa_sparse_splitkv_i8_tc_kernel<<<dim3(h_kv, n_splits, batch), 128u, 0, cs>>>(
+                    q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+                    split_scratch_dev, base_pos, h_q, h_kv, selected_cells_batch, budget, 0, kv, branch_split);
+                if (!check_launch("qsa_sparse_splitkv_i8_tc", err)) return false;
+            }
+            qsa_sparse_splitkv_reduce_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
+                split_scratch_dev, q_full_dev, out_dev, h_q, head_dim, n_splits);
+            return check_launch("qsa_sparse_splitkv_reduce", err);
+        }
+    }
+    if (kv.q4_kv) {
+        qsa_gqa_decode_i8_gated_window_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
+            q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
+        return check_launch("qsa_gqa_decode_i8_gated_window", err);
+    }
     const uint32_t gqa_ratio = (h_kv > 0u) ? (h_q / h_kv) : 0u;
     if (split_scratch_dev != nullptr && head_dim == 256u && (h_q & 3u) == 0u &&
         (gqa_ratio & 3u) == 0u && gqa_ratio >= 4u && batch >= 2u && batch <= 8u && base_pos >= 256) {

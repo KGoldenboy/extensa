@@ -120,6 +120,9 @@ struct Qwen4Weights {
     std::string expert_store_path;     // resolved store file (Mmap mode)
     bool expert_store_built{false};    // true when this load() had to build the store
 
+    // Set before load(): optional Sign-Magnitude Group-32 INT4 KV cache (4 expert slots/1K page vs 7 for INT8).
+    bool q4_kv{false};
+
     // Set before load(): optional PEFT LoRA adapter directory merged on GPU into dense BF16 weights before quantization.
     std::string lora_dir;
     float lora_scale{1.0f};
@@ -144,7 +147,8 @@ struct Qwen4Weights {
     // using live free VRAM minus `headroom_bytes` (default 64 MiB) instead of a blind 414 MiB pre-reserve!
     bool allocate_expert_cache(uint32_t ctx_tokens,
                                uint64_t headroom_bytes,
-                               std::string& err);
+                               std::string& err,
+                               bool q4_kv_override = false);
 
     bool pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err);
     bool map_expert_store(const std::string& model_dir, const SafeTensorsArchive& ar, std::string& err);

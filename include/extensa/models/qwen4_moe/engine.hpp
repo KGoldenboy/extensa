@@ -123,7 +123,8 @@ public:
               std::string& err,
               DFlash2Drafter* drafter = nullptr,
               uint64_t vram_headroom_mib = 64,
-              uint32_t ple_cache_mb = 0);
+              uint32_t ple_cache_mb = 0,
+              bool q4_kv = false);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -213,6 +214,7 @@ public:
 
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
+    bool q4_kv() const { return q4_kv_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
     uint32_t ple_cache_entries() const { return ple_cache_layout_.entries; }
     uint32_t ple_cache_mb() const { return ple_cache_layout_.cache_mb; }
@@ -310,12 +312,20 @@ private:
     void ngram_index_range(size_t begin_idx, size_t end_idx);
     void ngram_rebuild();
 
-    // Phase 8 Elastic Demand-Paged KV + Stage 6B (SPEC-16 12A) VRAM-Resident Pooled QSA Indexer
+    // Phase 8 Elastic Demand-Paged KV + Compressed FP8 Pooled QSA Indexer (~0.32 MiB/1K)
     bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
     bool release_kv_pages(std::string& err);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
-        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_};
+        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
     }
+    uint64_t kv_page_bytes() const { return kv_view(0u).page_bytes(); }
+    uint64_t kv_layer_stride() const { return kv_view(0u).layer_stride(); }
+    uint64_t kv_idx_pool_off() const { return kv_view(0u).idx_pool_off(); }
+    uint32_t kv_slots_per_page() const { return kv_view(0u).slots_per_page(); }
+    uint64_t kv_idx_layer_stride() const { return kv_view(0u).idx_layer_stride(); }
+    uint64_t kv_idx_page_bytes() const { return kv_view(0u).idx_page_bytes(); }
+    uint32_t kv_idx_pages_per_chunk() const { return kv_view(0u).idx_pages_per_chunk(); }
+    uint32_t kv_idx_slots_per_chunk() const { return kv_view(0u).idx_slots_per_chunk(); }
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err);
@@ -385,6 +395,7 @@ private:
     uint32_t allocated_kv_pages_{0};
     uint32_t vram_kv_pages_{0};
     uint32_t vram_kv_page_cap_{32};
+    bool q4_kv_{false};
     uint32_t active_expert_slots_{0};
     uint8_t** d_kv_page_ptrs_{nullptr};
     uint8_t** h_kv_page_ptrs_{nullptr};

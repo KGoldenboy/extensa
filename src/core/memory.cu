@@ -213,7 +213,9 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset
         return false;
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < file_offset + capacity_bytes) {
+    if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+        file_offset > static_cast<uint64_t>(st.st_size) ||
+        capacity_bytes > static_cast<uint64_t>(st.st_size) - file_offset) {
         ::close(fd);
         err = "expert store " + path + " is truncated";
         return false;
@@ -239,9 +241,9 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset
 }
 
 void PinnedArena::advise_willneed(uint64_t offset, uint64_t bytes) const {
-    if (!file_backed_ || offset >= capacity_) return;
+    if (!file_backed_ || bytes == 0 || offset >= capacity_) return;
     const uint64_t begin = offset & ~4095ull;
-    const uint64_t end = std::min(offset + bytes, capacity_);
+    const uint64_t end = offset + std::min(bytes, capacity_ - offset);
     (void) ::madvise(host_base_ + begin, end - begin, MADV_WILLNEED);
 }
 #else

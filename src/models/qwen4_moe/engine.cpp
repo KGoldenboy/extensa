@@ -453,7 +453,20 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
 
     if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {
         const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
-        if (!cuda_copy_h2d(w_->expert_cache_vram.base(), w_->pinned_experts.host_base(), total_exp_bytes, err)) {
+        if (w_->pinned_experts.is_file_backed()) {
+            // Chunked readahead + upload so a 24+ GB GPU + 16 GB RAM host avoids 4 KiB MADV_RANDOM faults.
+            const uint64_t chunk_bytes = 32ull * S::kExpertSlotBytes;
+            for (uint64_t off = 0; off < total_exp_bytes; off += chunk_bytes) {
+                const uint64_t cur = std::min(chunk_bytes, total_exp_bytes - off);
+                w_->pinned_experts.advise_willneed(off, cur);
+                if (off + cur < total_exp_bytes) {
+                    w_->pinned_experts.advise_willneed(off + cur, std::min(chunk_bytes, total_exp_bytes - (off + cur)));
+                }
+                if (!cuda_copy_h2d(w_->expert_cache_vram.base() + off, w_->pinned_experts.host_base() + off, cur, err)) {
+                    return false;
+                }
+            }
+        } else if (!cuda_copy_h2d(w_->expert_cache_vram.base(), w_->pinned_experts.host_base(), total_exp_bytes, err)) {
             return false;
         }
         for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
@@ -1070,9 +1083,13 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     const uint8_t* host_base = w_->pinned_experts.host_base();
     const bool pinned = w_->pinned_experts.is_pinned();
 
-    // --expert-store mmap (MADV_RANDOM): queue readahead for every warm slot before the copies fault it in.
-    if (w_->pinned_experts.is_file_backed()) {
-        for (uint32_t slot = 0; slot < to_load; ++slot) {
+    // --expert-store mmap (MADV_RANDOM): pipeline readahead with a bounded sliding window (~54 MiB)
+    // so large warm caches do not over-prefetch and evict early pages before the copy loop reaches them.
+    const bool file_backed = w_->pinned_experts.is_file_backed();
+    constexpr uint32_t kWarmLookahead = 32u;
+    if (file_backed) {
+        const uint32_t init_n = std::min(to_load, kWarmLookahead);
+        for (uint32_t slot = 0; slot < init_n; ++slot) {
             w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
                                                S::kExpertSlotBytes);
         }
@@ -1080,6 +1097,10 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
 
     // Bulk-DMA top `to_load` hot experts over copy_stream_ (~0.25s for 3,200+ experts on PCIe Gen4!)
     for (uint32_t slot = 0; slot < to_load; ++slot) {
+        if (file_backed && slot + kWarmLookahead < to_load) {
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * S::kExpertSlotBytes,
+                                               S::kExpertSlotBytes);
+        }
         const uint32_t gid = order[slot];
         const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
@@ -5137,6 +5158,15 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
         // Always restore borrowed tail expert slots so text-only/decode VRAM expert cache is 100% preserved!
         std::string rerr;
         bool restore_ok = true;
+        if (w_->pinned_experts.is_file_backed()) {
+            for (uint32_t s = active_slots; s < n_slots; ++s) {
+                const int32_t gid = slot_to_expert_[s];
+                if (gid >= 0) {
+                    w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
+                                                       S::kExpertSlotBytes);
+                }
+            }
+        }
         for (uint32_t s = active_slots; s < n_slots; ++s) {
             const int32_t gid = slot_to_expert_[s];
             if (gid >= 0) {

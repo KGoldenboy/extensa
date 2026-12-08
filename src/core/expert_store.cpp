@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -96,7 +97,11 @@ bool pread_full(int fd, void* dst, uint64_t n, uint64_t off) {
     while (done < n) {
         const ssize_t r = ::pread(fd, out + done, n - done, static_cast<off_t>(off + done));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
+        if (r == 0) {
+            errno = EIO;
+            return false;
+        }
+        if (r < 0) return false;
         done += static_cast<uint64_t>(r);
     }
     return true;
@@ -108,7 +113,11 @@ bool pwrite_full(int fd, const void* src, uint64_t n, uint64_t off) {
     while (done < n) {
         const ssize_t r = ::pwrite(fd, in + done, n - done, static_cast<off_t>(off + done));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
+        if (r == 0) {
+            errno = EIO;
+            return false;
+        }
+        if (r < 0) return false;
         done += static_cast<uint64_t>(r);
     }
     return true;
@@ -131,7 +140,9 @@ void remove_stale_tmp_files(const std::string& path) {
         if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
         const std::string pid_str = name.substr(prefix.size());
         if (pid_str.find_first_not_of("0123456789") != std::string::npos) continue;
+        errno = 0;
         const long pid = std::strtol(pid_str.c_str(), nullptr, 10);
+        if (errno == ERANGE || pid > static_cast<long>(std::numeric_limits<pid_t>::max())) continue;
         if (pid <= 0 || (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)) {
             std::error_code rec;
             fs::remove(ent.path(), rec);
@@ -170,9 +181,14 @@ bool check_spec(const ExpertStoreSpec& spec, std::string& err) {
         err = "empty expert store spec";
         return false;
     }
+    if (spec.slot_bytes > std::numeric_limits<uint64_t>::max() / spec.num_slots) {
+        err = "expert store payload size overflow";
+        return false;
+    }
+    const uint64_t payload = spec.payload_bytes();
     for (const auto& op : spec.ops) {
         if (op.shard >= spec.shard_paths.size() || op.nbytes == 0 ||
-            op.dst_off + op.nbytes > spec.payload_bytes() ||
+            op.dst_off > payload || op.nbytes > payload - op.dst_off ||
             op.dst_off / spec.slot_bytes != (op.dst_off + op.nbytes - 1) / spec.slot_bytes) {
             err = "invalid expert store copy op (dst_off=" + std::to_string(op.dst_off) + ")";
             return false;
@@ -213,6 +229,7 @@ bool expert_store_fingerprint(const ExpertStoreSpec& spec, uint64_t& out, std::s
 }
 
 bool expert_store_is_valid(const std::string& path, const ExpertStoreSpec& spec, uint64_t fingerprint, std::string& why) {
+    if (!check_spec(spec, why)) return false;
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         why = "not found";

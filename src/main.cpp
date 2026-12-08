@@ -1440,7 +1440,7 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     } else if (arch == ModelArch::Inkling2Mini) {
-        if (expert_store.mode == extensa::ExpertStoreMode::Mmap) {
+        if (cmd != "inspect" && expert_store.mode == extensa::ExpertStoreMode::Mmap) {
             std::fprintf(stderr, "error: --expert-store mmap is only implemented for qwen4_moe checkpoints\n");
             return 2;
         }

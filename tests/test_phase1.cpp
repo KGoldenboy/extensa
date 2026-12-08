@@ -107,7 +107,16 @@ void test_fp8_quant_gpu() {
 // Opt-in file-backed expert store (--expert-store mmap): build / validate / map round-trip on synthetic shards.
 void test_expert_store_file_backed_arena() {
 #ifdef _WIN32
-    std::printf("[SKIP] expert_store_file_backed_arena (--expert-store mmap is Linux-only)\n");
+    using namespace extensa;
+    ExpertStoreMode mode = ExpertStoreMode::Ram;
+    EXTENSA_ASSERT(parse_expert_store_mode("mmap", mode) && mode == ExpertStoreMode::Mmap);
+    EXTENSA_ASSERT(parse_expert_store_mode("ram", mode) && mode == ExpertStoreMode::Ram);
+    EXTENSA_ASSERT(!parse_expert_store_mode("auto", mode));
+    ExpertStoreOptions opts;
+    std::string err;
+    EXTENSA_ASSERT(resolve_expert_store_options("ram", "", opts, err) && opts.mode == ExpertStoreMode::Ram);
+    EXTENSA_ASSERT(!resolve_expert_store_options("mmap", "", opts, err) && !err.empty());
+    std::printf("[PASS] expert_store_file_backed_arena (Windows option guard verified; mmap is Linux-only)\n");
 #else
     using namespace extensa;
     namespace fs = std::filesystem;
@@ -132,7 +141,7 @@ void test_expert_store_file_backed_arena() {
         shard_data[s].resize(shard_bytes[s]);
         for (auto& b : shard_data[s]) b = static_cast<uint8_t>(next());
         const fs::path p = dir / ("model-0000" + std::to_string(s + 1) + "-of-00002.safetensors");
-        FILE* f = std::fopen(p.c_str(), "wb");
+        FILE* f = std::fopen(p.string().c_str(), "wb");
         EXTENSA_ASSERT(f != nullptr);
         EXTENSA_ASSERT(std::fwrite(shard_data[s].data(), 1, shard_data[s].size(), f) == shard_data[s].size());
         std::fclose(f);
@@ -179,6 +188,9 @@ void test_expert_store_file_backed_arena() {
         EXTENSA_ASSERT_MSG(pa.init_file_backed(store, kExpertStoreHeaderBytes, spec.payload_bytes(), MapAdvice::Normal, err),
                            err.c_str());
         EXTENSA_ASSERT(pa.is_file_backed() && !pa.is_pinned() && pa.dev_base() == nullptr);
+        pa.advise_willneed(0, 0);
+        pa.advise_willneed(spec.payload_bytes(), 4096);
+        pa.advise_willneed(0, spec.slot_bytes);
         EXTENSA_ASSERT(std::memcmp(pa.host_base(), ref.data(), ref.size()) == 0);
         VramArena va;
         EXTENSA_ASSERT_MSG(va.init(spec.slot_bytes, err), err.c_str());
@@ -204,6 +216,8 @@ void test_expert_store_file_backed_arena() {
         std::fwrite(&flipped, 1, 1, f);
         std::fclose(f);
         EXTENSA_ASSERT(!expert_store_is_valid(store, spec, fp, why));
+        ExpertStoreSpec empty_spec;
+        EXTENSA_ASSERT(!expert_store_is_valid(store, empty_spec, fp, why));
     }
 
     ExpertStoreMode mode = ExpertStoreMode::Ram;

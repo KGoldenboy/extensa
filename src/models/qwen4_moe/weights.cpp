@@ -281,10 +281,12 @@ bool Qwen4Weights::load(const std::string& model_dir,
             err = "insufficient host memory for offloaded NVFP4 experts: need ~" + gib_str(needed_host) +
                   " (32 GB RAM recommended for 8 GB GPUs; detected " + gib_str(hmem.total_bytes) +
                   " RAM + " + gib_str(hmem.swap_free_bytes) + " free swap)";
+#ifndef _WIN32
             if (!file_store) {
                 err += "; or pass --expert-store mmap to page experts from a one-time " +
                        gib_str(plan.pinned_experts_ram_bytes) + " cache file on disk";
             }
+#endif
             return false;
         }
         if (!file_store && hmem.available_bytes > 0 &&
@@ -294,6 +296,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                          "using laptop-safe pageable expert arena.\n",
                          gib_str(hmem.available_bytes).c_str(),
                          static_cast<double>(plan.pinned_experts_ram_bytes + (2ull << 30)) / (1024.0 * 1024.0 * 1024.0));
+#ifndef _WIN32
             if (hmem.available_bytes < plan.pinned_experts_ram_bytes) {
                 std::fprintf(stderr,
                              "[extensa] hint: the expert arena does not fit in RAM and will swap. "
@@ -301,6 +304,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                              "cache file instead.\n",
                              gib_str(plan.pinned_experts_ram_bytes).c_str());
             }
+#endif
         }
     }
 

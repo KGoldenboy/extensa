@@ -7,6 +7,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sched.h>
+#endif
 
 namespace extensa::ops {
 
@@ -158,6 +161,10 @@ private:
     uint32_t num_threads_{0};
     std::vector<uint32_t> worker_cpus_;
     std::vector<std::thread> workers_;
+#ifndef _WIN32
+    cpu_set_t saved_caller_affinity_{};
+    bool has_saved_affinity_{false};
+#endif
 
     // Stage 5A: Pad all hot atomics to separate 64B cache lines (zero cross-core false sharing!)
     alignas(64) std::atomic<bool> stop_{false};

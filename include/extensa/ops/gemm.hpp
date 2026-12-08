@@ -19,6 +19,7 @@ public:
     bool init(void* stream, std::string& err);
     bool set_workspace(void* ws_dev, uint64_t bytes, std::string& err);
     void release();
+    bool is_sm61() const { return is_sm61_; }
 
     // Y[B, rows] = X[B, cols] @ (W_fp8[rows, cols] * row_scales[rows])^T
     // Uses `w_bf16_scratch` (at least rows * cols * 2 bytes) and `x_bf16_scratch` (at least B * cols * 2 bytes)
@@ -77,7 +78,13 @@ public:
                        std::string& err);
 
 private:
+    bool ensure_sm61_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& err);
     void* handle_{nullptr};
+    bool is_sm61_{false};
+    void* ws_dev_{nullptr};
+    uint64_t ws_bytes_{0};
+    void* fallback_ws_dev_{nullptr};
+    uint64_t fallback_ws_bytes_{0};
 };
 
 }  // namespace extensa::ops

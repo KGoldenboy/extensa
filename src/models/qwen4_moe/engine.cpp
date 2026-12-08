@@ -325,6 +325,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_g_unique_cnt_ = reinterpret_cast<uint32_t*>(d_g_meta + 3072u);
     d_g_pair_tok_ = reinterpret_cast<uint32_t*>(d_g_meta + 4096u);
     d_g_pair_w_ = reinterpret_cast<float*>(d_g_meta + 5120u);
+    auto* d_gm_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
+    d_gm_unique_slots_ = reinterpret_cast<const uint8_t**>(d_gm_meta);
+    d_gm_unique_off_ = reinterpret_cast<uint32_t*>(d_gm_meta + 2048u);
+    d_gm_unique_cnt_ = reinterpret_cast<uint32_t*>(d_gm_meta + 3072u);
+    d_gm_pair_tok_ = reinterpret_cast<uint32_t*>(d_gm_meta + 4096u);
+    d_gm_pair_w_ = reinterpret_cast<float*>(d_gm_meta + 5120u);
     d_expert_to_slot_ = static_cast<int32_t*>(runtime_vram_.alloc(S::kTotalExperts * sizeof(int32_t), 256));
     d_num_unique_hits_ = static_cast<uint32_t*>(runtime_vram_.alloc(sizeof(uint32_t), 256));
     device_expert_map_dirty_ = true;
@@ -427,6 +433,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
     h_b_mixed_ = reinterpret_cast<float*>(hb + 262144);                                 // 256 KB
     h_b_cpu_out_ = reinterpret_cast<float*>(hb + 524288);                               // 256 KB
+    // Contiguous 6,144 B pinned layout for PCIe GPU-offloaded misses (fits in unused gap before 1 MiB)
+    h_gm_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 786432);                // +0    (2048 B)
+    h_gm_unique_off_ = reinterpret_cast<uint32_t*>(hb + 788480);                        // +2048 (1024 B)
+    h_gm_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 789504);                        // +3072 (1024 B)
+    h_gm_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 790528);                          // +4096 (1024 B)
+    h_gm_pair_w_ = reinterpret_cast<float*>(hb + 791552);                               // +5120 (1024 B)
 
     h_promo_bounce_ = hb + (1ull << 20);
     for (uint32_t p = 0; p < kPromoRing; ++p) {
@@ -512,6 +524,31 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                 std::fprintf(stderr, "[extensa] iGPU MoE co-processor: %s (min_u=%u, frac=%.2f)\n",
                              igpu_info.c_str(), igpu_min_u_, igpu_frac_);
             }
+        }
+    }
+
+    // 5d. Stage 3b: Opt-in dual-bus PCIe GPU+CPU missed-expert co-processing (EXTENSA_PCIE_MOE=1).
+    //     Default OFF: empirically on GTX 1080 + dual-channel DDR4-2400, zero-copy PCIe reads contend
+    //     with the 4-core CPU over the shared DDR4 memory controller; kept opt-in for wider-bus hosts.
+    pcie_moe_enabled_ = false;
+    pcie_moe_min_u_ = 4u;
+    pcie_moe_frac_ = 0.35f;
+    {
+        bool want_pcie = false;
+        if (const char* env_pm = std::getenv("EXTENSA_PCIE_MOE")) {
+            want_pcie = (std::atoi(env_pm) != 0);
+        }
+        if (const char* env_mu = std::getenv("EXTENSA_PCIE_MOE_MIN_U")) {
+            const int v = std::atoi(env_mu);
+            if (v >= 1 && v <= 64) pcie_moe_min_u_ = static_cast<uint32_t>(v);
+        }
+        if (const char* env_fr = std::getenv("EXTENSA_PCIE_MOE_FRAC")) {
+            const float f = static_cast<float>(std::atof(env_fr));
+            if (f >= 0.0f && f <= 1.0f) pcie_moe_frac_ = f;
+        }
+        if (want_pcie && pcie_moe_frac_ > 0.01f && !igpu_enabled_ &&
+            w_->pinned_experts.dev_base() != nullptr && w_->expert_cache_slots < S::kTotalExperts) {
+            pcie_moe_enabled_ = true;
         }
     }
 
@@ -869,6 +906,7 @@ bool Qwen4Engine::reset(std::string& err) {
     prev_tok2_ = -1;
     draft_oov_rej_ = 0;
     draft_oov_rounds_ = 0;
+    accept_rate_ema_ = 0.60f;
     stoch_beta_ema_[0].fill(0.0f);
     stoch_beta_ema_[1].fill(0.0f);
     stoch_beta_low_ = 0.45f;
@@ -982,6 +1020,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     }
     draft_oov_rej_ = 0;
     draft_oov_rounds_ = 0;
+    accept_rate_ema_ = 0.60f;
     stoch_beta_ema_[0].fill(0.0f);
     stoch_beta_ema_[1].fill(0.0f);
     stoch_beta_low_ = 0.45f;
@@ -2059,7 +2098,6 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
 
     // 3. Group BOTH VRAM hits (GPU) AND host misses (CPU) by unique expert ID using zero-heap stack arrays!
-    uint8_t tok_has_miss[kMaxPrefillBatch]{};
     uint32_t tok_n_hit[kMaxPrefillBatch]{};
     int32_t layer_used_slots[kMaxPrefillBatch * S::kTopK]{};
     uint32_t n_used_slots = 0;
@@ -2085,7 +2123,6 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
 
     for (uint32_t t = 0; t < batch; ++t) {
         uint32_t n_hit = 0;
-        uint32_t n_miss = 0;
         for (uint32_t k = 0; k < S::kTopK; ++k) {
             const uint32_t e = static_cast<uint32_t>(h_b_ids_[t * S::kTopK + k]);
             const uint32_t gid = layer_idx * S::kNumExperts + e;
@@ -2109,13 +2146,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 miss_tok[e][c] = t;
                 miss_w[e][c] = h_b_weights_[t * S::kTopK + k];
                 miss_cnt[e] = c + 1u;
-                ++n_miss;
                 ++stats_.expert_cache_misses;
                 if (verify_mode) ++stats_.decode_expert_misses;
             }
         }
         tok_n_hit[t] = n_hit;
-        tok_has_miss[t] = n_miss > 0 ? 1 : 0;
     }
 
     // Launch grouped GPU hits IMMEDIATELY (skipped when Stage 5B device moe_plan already launched them!)
@@ -2158,10 +2193,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         for (uint32_t u = 0; u < num_unique_hits; ++u) total_hit_pairs += hit_cnt[active_hit_exps[u]];
     }
 
-    // 4. Execute ALL unique missed experts on P+E AVX-VNNI CPU pool in parallel with GPU hits!
-    //    LPT-sort misses by descending token count BEFORE CPU launch so multi-token experts start first!
+    // 4. Execute ALL unique missed experts via dual-bus PCIe GPU (top multi-hit) + CPU AVX2 pool!
+    //    LPT-sort misses by descending token count BEFORE launch so multi-token experts run on GPU/first!
     double layer_cpu_compute_ms = 0.0;
     uint32_t total_miss_pairs_prof = 0;
+    uint32_t gpu_miss_tok_mask = 0u;
+    uint32_t cpu_miss_tok_mask = 0u;
     if (num_unique_misses > 0) {
         if (num_unique_misses > 1u) {
             std::sort(active_miss_exps, active_miss_exps + num_unique_misses, [&](uint32_t a, uint32_t b) {
@@ -2169,61 +2206,113 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             });
         }
         const auto t_cpu0 = std::chrono::steady_clock::now();
-        const uint8_t* m_slots[S::kNumExperts];
-        uint32_t m_off[S::kNumExperts];
-        uint32_t m_cnt[S::kNumExperts];
-        uint32_t m_ptok[kMaxPrefillBatch * S::kTopK];
-        float m_pw[kMaxPrefillBatch * S::kTopK];
-        uint32_t total_miss_pairs = 0;
-        for (uint32_t u = 0; u < num_unique_misses; ++u) {
-            const uint32_t e = active_miss_exps[u];
-            const uint32_t gid = layer_idx * S::kNumExperts + e;
-            m_slots[u] = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-            m_off[u] = total_miss_pairs;
-            const uint32_t cnt = miss_cnt[e];
-            m_cnt[u] = cnt;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                m_ptok[total_miss_pairs] = miss_tok[e][i];
-                m_pw[total_miss_pairs] = miss_w[e][i];
-                ++total_miss_pairs;
-            }
-        }
-        total_miss_pairs_prof = total_miss_pairs;
-        bool igpu_dispatched = false;
-        uint32_t u_igpu = 0u;
-        if (igpu_enabled_ && vk_igpu_.is_ready() && num_unique_misses >= igpu_min_u_ &&
-            batch <= ops::VkIgpuNvfp4::kMaxBatch) {
-            if (igpu_frac_ >= 0.99f) {
-                u_igpu = std::min<uint32_t>(num_unique_misses, ops::VkIgpuNvfp4::kMaxUnique);
+        const uint8_t* dev_miss_base = w_->pinned_experts.dev_base();
+        uint32_t u_gpu = 0u;
+        if (pcie_moe_enabled_ && dev_miss_base != nullptr && !igpu_enabled_ &&
+            num_unique_misses >= pcie_moe_min_u_) {
+            if (pcie_moe_frac_ >= 0.99f) {
+                u_gpu = num_unique_misses;
             } else {
-                u_igpu = std::clamp<uint32_t>(
-                    static_cast<uint32_t>(std::lround(static_cast<float>(num_unique_misses) * igpu_frac_)),
-                    1u, std::min<uint32_t>(num_unique_misses - 1u, ops::VkIgpuNvfp4::kMaxUnique));
+                u_gpu = std::clamp<uint32_t>(
+                    static_cast<uint32_t>(std::lround(static_cast<float>(num_unique_misses) * pcie_moe_frac_)),
+                    1u, std::max<uint32_t>(1u, num_unique_misses - 1u));
             }
-            igpu_dispatched = vk_igpu_.submit_grouped_misses(
-                m_slots, m_off, m_cnt, u_igpu, m_ptok, m_pw, h_b_mixed_, batch);
-            if (!igpu_dispatched) u_igpu = 0u;
+            uint32_t gpu_miss_pairs = 0u;
+            for (uint32_t u = 0; u < u_gpu; ++u) {
+                const uint32_t e = active_miss_exps[u];
+                const uint32_t gid = layer_idx * S::kNumExperts + e;
+                h_gm_unique_slots_[u] = dev_miss_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                h_gm_unique_off_[u] = gpu_miss_pairs;
+                const uint32_t cnt = miss_cnt[e];
+                h_gm_unique_cnt_[u] = cnt;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint32_t tok = miss_tok[e][i];
+                    h_gm_pair_tok_[gpu_miss_pairs] = tok;
+                    h_gm_pair_w_[gpu_miss_pairs] = miss_w[e][i];
+                    gpu_miss_tok_mask |= (1u << tok);
+                    ++gpu_miss_pairs;
+                }
+            }
+            total_miss_pairs_prof += gpu_miss_pairs;
+            const bool need_zero_block_out = (!use_device_plan && num_unique_hits == 0u);
+            if (!cuda_copy_h2d_async(d_gm_unique_slots_, h_gm_unique_slots_, 6144u, stream_, err)) return false;
+            if (!ops::nvfp4_experts_batch_grouped(d_gm_unique_slots_, d_gm_unique_off_, d_gm_unique_cnt_, u_gpu,
+                                                  d_gm_pair_tok_, d_gm_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                                                  batch, S::kHiddenSize, S::kMoeInter,
+                                                  S::kGateDataOff, S::kGateScaleOff,
+                                                  S::kUpDataOff, S::kUpScaleOff,
+                                                  S::kDownDataOff, S::kDownScaleOff,
+                                                  S::kMetaOff, stream_, err, /*zero_out=*/need_zero_block_out,
+                                                  /*x_f16_dev=*/d_x_bf16_scratch_,
+                                                  /*x_f16_ready=*/true)) {
+                return false;
+            }
         }
-        const uint32_t u_cpu = num_unique_misses - u_igpu;
-        if (u_cpu > 0u) {
-            cpu_pool_.run_grouped_misses(m_slots + u_igpu, m_off + u_igpu, m_cnt + u_igpu, u_cpu, m_ptok, m_pw,
-                                         h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
-                                         S::kGateDataOff, S::kGateScaleOff,
-                                         S::kUpDataOff, S::kUpScaleOff,
-                                         S::kDownDataOff, S::kDownScaleOff,
-                                         S::kMetaOff,
-                                         join_prof ? &stats_.cpu_prof : nullptr);
+
+        const uint32_t rem_misses = num_unique_misses - u_gpu;
+        if (rem_misses > 0u) {
+            const uint8_t* m_slots[S::kNumExperts];
+            uint32_t m_off[S::kNumExperts];
+            uint32_t m_cnt[S::kNumExperts];
+            uint32_t m_ptok[kMaxPrefillBatch * S::kTopK];
+            float m_pw[kMaxPrefillBatch * S::kTopK];
+            uint32_t total_miss_pairs = 0;
+            for (uint32_t u = 0; u < rem_misses; ++u) {
+                const uint32_t e = active_miss_exps[u_gpu + u];
+                const uint32_t gid = layer_idx * S::kNumExperts + e;
+                m_slots[u] = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                m_off[u] = total_miss_pairs;
+                const uint32_t cnt = miss_cnt[e];
+                m_cnt[u] = cnt;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint32_t tok = miss_tok[e][i];
+                    m_ptok[total_miss_pairs] = tok;
+                    m_pw[total_miss_pairs] = miss_w[e][i];
+                    cpu_miss_tok_mask |= (1u << tok);
+                    ++total_miss_pairs;
+                }
+            }
+            total_miss_pairs_prof += total_miss_pairs;
+            bool igpu_dispatched = false;
+            uint32_t u_igpu = 0u;
+            if (igpu_enabled_ && vk_igpu_.is_ready() && rem_misses >= igpu_min_u_ &&
+                batch <= ops::VkIgpuNvfp4::kMaxBatch) {
+                if (igpu_frac_ >= 0.99f) {
+                    u_igpu = std::min<uint32_t>(rem_misses, ops::VkIgpuNvfp4::kMaxUnique);
+                } else {
+                    u_igpu = std::clamp<uint32_t>(
+                        static_cast<uint32_t>(std::lround(static_cast<float>(rem_misses) * igpu_frac_)),
+                        1u, std::min<uint32_t>(rem_misses - 1u, ops::VkIgpuNvfp4::kMaxUnique));
+                }
+                igpu_dispatched = vk_igpu_.submit_grouped_misses(
+                    m_slots, m_off, m_cnt, u_igpu, m_ptok, m_pw, h_b_mixed_, batch);
+                if (!igpu_dispatched) u_igpu = 0u;
+            }
+            const uint32_t u_cpu = rem_misses - u_igpu;
+            if (u_cpu > 0u) {
+                cpu_pool_.run_grouped_misses(m_slots + u_igpu, m_off + u_igpu, m_cnt + u_igpu, u_cpu, m_ptok, m_pw,
+                                             h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
+                                             S::kGateDataOff, S::kGateScaleOff,
+                                             S::kUpDataOff, S::kUpScaleOff,
+                                             S::kDownDataOff, S::kDownScaleOff,
+                                             S::kMetaOff,
+                                             join_prof ? &stats_.cpu_prof : nullptr);
+            }
+            if (igpu_dispatched) {
+                vk_igpu_.wait_and_accum(h_b_cpu_out_, batch, S::kHiddenSize, /*overwrite=*/(u_cpu == 0u));
+            }
+            const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
+            layer_cpu_compute_ms = cpu_ms;
+            stats_.miss_h2d_ms += cpu_ms;
+            if (join_prof) {
+                if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+            }
+            if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+        } else {
+            if (join_prof) {
+                if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+            }
         }
-        if (igpu_dispatched) {
-            vk_igpu_.wait_and_accum(h_b_cpu_out_, batch, S::kHiddenSize, /*overwrite=*/(u_cpu == 0u));
-        }
-        const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
-        layer_cpu_compute_ms = cpu_ms;
-        stats_.miss_h2d_ms += cpu_ms;
-        if (join_prof) {
-            if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
-        }
-        if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
     } else {
         if (join_prof) {
             if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
@@ -2251,12 +2340,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
     }
 
-    // 5. Fuse GPU hits + CPU misses + gated shared expert for ALL tokens in ONE launch!
-    uint32_t has_gpu_mask = 0u;
-    uint32_t has_cpu_mask = 0u;
+    // 5. Fuse GPU hits + PCIe GPU misses + CPU misses + gated shared expert for ALL tokens in ONE launch!
+    uint32_t has_gpu_mask = gpu_miss_tok_mask;
+    uint32_t has_cpu_mask = cpu_miss_tok_mask;
     for (uint32_t t = 0; t < batch; ++t) {
         if (tok_n_hit[t] > 0) has_gpu_mask |= (1u << t);
-        if (tok_has_miss[t]) has_cpu_mask |= (1u << t);
     }
     if (!kernels::add_gated_shared_batch(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
                                          has_cpu_mask ? d_b_tmp8192_ : nullptr,
@@ -2958,7 +3046,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 sam_cap = std::min<uint32_t>({kMaxVerifyWindow, max_new_tokens, rem_ctx});  // strong match -> up to V=16!
                 min_take = 3u;
             } else if (match_len >= 6u) {
-                sam_cap = std::min<uint32_t>({max_V, max_new_tokens, rem_ctx});             // 6-7 gram -> V<=8 (0.00ms draft!)
+                sam_cap = std::min<uint32_t>({12u, kMaxVerifyWindow, max_new_tokens, rem_ctx});  // 6-7 gram -> up to V=12 (0.00ms draft!)
                 min_take = 3u;
             } else if (!tree_spec_enabled && match_len >= 4u && n >= 256u) {
                 sam_cap = std::min<uint32_t>({max_V, max_new_tokens, rem_ctx});             // legacy solo 4-5 gram when tree off
@@ -3065,18 +3153,63 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         has_stochastic_draft = use_stoch;
         stats_.prof_dflash_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
 
-        // Adaptive Verify Window W in [3..max_V]:
+        // Adaptive Verify Window W in [3..max_V] + online acceptance-EMA prose clamp & greedy SAM tail extension:
+        float draft_cum = 1.0f;
         if (max_V > 3u) {
-            float cum = 1.0f;
             uint32_t adapt_V = 1u;
             const uint32_t min_V = (draft_probs[0] >= 0.35f) ? 4u : 3u;
             for (uint32_t p = 0; p + 1u < max_V; ++p) {
                 const float pr = draft_probs[p];
-                cum *= pr;
+                draft_cum *= pr;
                 ++adapt_V;
-                if (adapt_V >= min_V && (cum < 0.015f || pr < 0.14f)) break;
+                if (adapt_V >= min_V && (draft_cum < 0.015f || pr < 0.14f)) break;
             }
             V = adapt_V;
+        }
+        if (!constrained_active && max_V > 4u) {
+            // Only clamp verify window when acceptance genuinely collapses (< 28%) so weight-bandwidth-bound
+            // V=6..8 windows keep full tokens/round on normal prose (~50%) and code (~43-62%)!
+            if (accept_rate_ema_ < 0.28f) {
+                const bool high_conf = (V >= 4u && draft_probs[0] >= 0.80f && draft_probs[1] >= 0.70f && draft_probs[2] >= 0.65f);
+                if (!high_conf && V > 4u) V = 4u;
+            }
+        }
+        // High-acceptance greedy DFlash2 + SAM tail extension (0.00ms extra draft cost, up to V=14!)
+        if (!constrained_active && params.temperature <= 0.0f && !has_rep_pen &&
+            V == max_V && max_V >= 4u && draft_cum >= 0.35f && history_tokens_.size() >= 16u && sam_nodes_.size() > 1u) {
+            int32_t st = sam_last_;
+            int32_t cur_len = sam_nodes_[static_cast<size_t>(st)].len;
+            auto step_sam = [&](int32_t tk) {
+                if (sam_find_edge(st, tk) < 0) {
+                    while (st >= 0 && sam_find_edge(st, tk) < 0) {
+                        st = sam_nodes_[static_cast<size_t>(st)].link;
+                    }
+                    if (st < 0) {
+                        st = 0;
+                        cur_len = 0;
+                        return;
+                    }
+                    cur_len = sam_nodes_[static_cast<size_t>(st)].len;
+                }
+                st = sam_find_edge(st, tk);
+                ++cur_len;
+            };
+            step_sam(anchor_tok);
+            for (uint32_t k = 0u; k + 1u < V; ++k) step_sam(draft_ids[k]);
+            if (st > 0) {
+                const auto& ns = sam_nodes_[static_cast<size_t>(st)];
+                const uint32_t ext_max = std::min<uint32_t>({14u, kMaxVerifyWindow, max_new_tokens, rem_ctx});
+                if (cur_len >= 6 && ns.last_pos >= 0 && V < ext_max) {
+                    const size_t base_i = static_cast<size_t>(ns.last_pos);
+                    const size_t n_hist = history_tokens_.size();
+                    for (uint32_t k = 0u; V < ext_max && base_i + 1u + k < n_hist; ++k) {
+                        const int32_t cand = history_tokens_[base_i + 1u + k];
+                        if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
+                        draft_ids[V - 1u] = cand;
+                        ++V;
+                    }
+                }
+            }
         }
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
         // any deterministic schema-forced suffix (e.g. `,"next_key":`) onto the tail of the SAME window!
@@ -3136,7 +3269,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t V_A = V;
     int32_t branch_b_ids[kMaxVerifyWindow]{};
     uint32_t V_B = 0u;
-    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u) {
+    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && V <= max_V) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
         if (is_greedy && sam_alt_len >= 2u && sam_alt_ids[0] != draft_ids[0] && max_total_V >= 5u) {
             // Hybrid SAM + DFlash2: trim Branch A tail by 1..2 if needed so V_A + V_B <= max_total_V!
@@ -3858,6 +3991,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
     }
 
+    if (!ngram_hit && n_draft_verify > 0u) {
+        const float round_acc = static_cast<float>(matched_drafts) / static_cast<float>(n_draft_verify);
+        accept_rate_ema_ = 0.80f * accept_rate_ema_ + 0.20f * round_acc;
+    }
+
     // 6. Commit the `accepted` real target taps into DFlash2's KV ring (compacting Branch B taps if it won!)
     const auto t_c0 = Clock::now();
     if (!drafter_->commit(accepted, base_pos, stream_, err, branch_b_commit)) return false;
@@ -3999,10 +4137,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint64_t off_t_small_a = bump(static_cast<uint64_t>(T) * S::kNumExperts * sizeof(float));
     const uint64_t off_t_small_b = bump(static_cast<uint64_t>(T) * S::kGdnValHeads * sizeof(float));
     const uint64_t off_t_x_bf16 = bump(static_cast<uint64_t>(T) * S::kHcStreamDim * sizeof(uint16_t));
-    // Stage 4 R5+R7: Borrow BOTH 32 MiB BF16 weight dequant buffers AND 32 MiB cuBLASLt workspace from tail slots!
+    // Stage 4 R5+R7: Borrow BOTH 32 MiB BF16 weight dequant buffers AND cuBLAS/FP32-tile workspace from tail slots!
     const uint64_t off_w_primary = bump(32ull << 20);
     const uint64_t off_w_extra = bump(32ull << 20);
-    const uint64_t off_blas_ws = bump(32ull << 20);
+    const uint64_t blas_ws_bytes = blas_.is_sm61() ? (36ull << 20) : (32ull << 20);
+    const uint64_t off_blas_ws = bump(blas_ws_bytes);
     const uint64_t off_m_mixed_bf16 = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(uint16_t));
     const int32_t budget_cfg = static_cast<int32_t>(w_->config.indexer_budget);
     const bool need_sparse_qsa = (pos_ + static_cast<int32_t>(batch) > budget_cfg);
@@ -4099,8 +4238,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     auto* d_t_idx_scores = need_sparse_qsa ? reinterpret_cast<float*>(borrow_base + off_t_idx_scores) : nullptr;
     auto* d_t_idx_cells = need_sparse_qsa ? reinterpret_cast<int32_t*>(borrow_base + off_t_idx_cells) : nullptr;
 
-    // Bind borrowed 32 MiB cuBLASLt workspace (detached unconditionally in restore_borrowed_slots!)
-    if (!blas_.set_workspace(borrow_base + off_blas_ws, 32ull << 20, err)) return false;
+    // Bind borrowed cuBLASLt / sm_61 FP32-tile workspace (detached unconditionally in restore_borrowed_slots!)
+    if (!blas_.set_workspace(borrow_base + off_blas_ws, blas_ws_bytes, err)) return false;
 
     // Stage 4 C2: Track per-expert prompt hits separately so long prefills never poison expert_lrfu_ scale,
     // and seed the n_borrow restored tail slots with the hottest prompt experts at 0 ms extra TTFT!

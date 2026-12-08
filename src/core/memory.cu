@@ -126,7 +126,8 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
                 compat::advise_hugepage(p, aligned_cap);
                 // Fault 1 byte per 2 MiB stride in parallel BEFORE cudaHostRegister so Linux allocates true 2 MiB hugepages fast!
                 const uint64_t n_pages = aligned_cap >> 21;
-                const uint32_t nt = (n_pages >= 64u) ? 8u : 1u;
+                const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+                const uint32_t nt = (n_pages >= 64u) ? std::min<uint32_t>(8u, hw) : 1u;
                 auto* bytes = static_cast<volatile uint8_t*>(p);
                 if (nt == 1u) {
                     for (uint64_t i = 0; i < n_pages; ++i) bytes[i << 21] = 0;

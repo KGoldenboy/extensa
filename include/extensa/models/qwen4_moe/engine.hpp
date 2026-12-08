@@ -335,6 +335,7 @@ private:
     uint32_t spec_window_{8};
     uint32_t draft_oov_rej_{0};
     uint32_t draft_oov_rounds_{0};
+    float accept_rate_ema_{0.60f};
     // Stage 2 causal 6-grid EMA for lossless stochastic draft temperature calibration ({0.45,0.55,0.65,0.75,0.85,0.95})
     std::array<std::array<float, 6>, 2> stoch_beta_ema_{};
     float stoch_beta_low_{0.75f};
@@ -346,6 +347,10 @@ private:
     bool igpu_enabled_{false};
     uint32_t igpu_min_u_{8};
     float igpu_frac_{0.45f};
+    // Stage 3b: Dual-bus PCIe GPU+CPU missed-expert co-processing via GPU-mapped pinned_experts.dev_base()
+    bool pcie_moe_enabled_{false};
+    uint32_t pcie_moe_min_u_{4};
+    float pcie_moe_frac_{0.35f};
     ops::BlasContext blas_;
 
     VramArena runtime_vram_;
@@ -467,6 +472,12 @@ private:
     uint32_t* d_g_unique_cnt_{nullptr};
     uint32_t* d_g_pair_tok_{nullptr};
     float* d_g_pair_w_{nullptr};
+    // Separate 6 KB device metadata block for PCIe GPU-offloaded misses (zero race with use_device_plan!)
+    const uint8_t** d_gm_unique_slots_{nullptr};
+    uint32_t* d_gm_unique_off_{nullptr};
+    uint32_t* d_gm_unique_cnt_{nullptr};
+    uint32_t* d_gm_pair_tok_{nullptr};
+    float* d_gm_pair_w_{nullptr};
     // Stage 5B: Device-side MoE route planner mirror (40 KB, synced only at round boundaries!)
     int32_t* d_expert_to_slot_{nullptr};
     uint32_t* d_num_unique_hits_{nullptr};
@@ -508,6 +519,11 @@ private:
     uint32_t* h_g_unique_cnt_{nullptr};
     uint32_t* h_g_pair_tok_{nullptr};
     float* h_g_pair_w_{nullptr};
+    const uint8_t** h_gm_unique_slots_{nullptr};
+    uint32_t* h_gm_unique_off_{nullptr};
+    uint32_t* h_gm_unique_cnt_{nullptr};
+    uint32_t* h_gm_pair_tok_{nullptr};
+    float* h_gm_pair_w_{nullptr};
     int32_t* h_verify_argmax_ids_{nullptr};
     kernels::VerifyAcceptResult* h_verify_res_{nullptr};
     int32_t* h_verify_draft_ids_{nullptr};

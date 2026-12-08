@@ -25,9 +25,28 @@ namespace extensa::ops {
 //     for both e2m1x2 -> f16x2 and e4m3 / e4m3x2 -> f16 / f16x2 using explicit
 //     non-FTZ PTX mul.rn.f16 / mul.rn.f16x2 (immune to --use_fast_math -ftz=true).
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+// Pascal: exact E4M3 -> fp16 bits with integer ALU only (GP104 runs fp16 math at 1/64 rate).
+__device__ __forceinline__ uint32_t e4m3_to_f16_bits(uint32_t u) {
+    const uint32_t s = (u & 0x80u) << 8;
+    const uint32_t e = (u >> 3) & 0xFu;
+    const uint32_t m = u & 0x7u;
+    if (e == 0u) {
+        const uint32_t p = 31u - __clz(m | 1u);
+        return s | ((m == 0u) ? 0u : (((6u + p) << 10) | ((m - (1u << p)) << (10u - p))));
+    }
+    if (e == 15u && m == 7u) return s | 0x7E00u;
+    return s | (((e + 8u) << 10) | (m << 7));
+}
+#endif
+
 __device__ __forceinline__ __half_raw fp8_e4m3_to_halfraw(uint8_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __half_raw res;
+    res.x = static_cast<unsigned short>(e4m3_to_f16_bits(static_cast<uint32_t>(b)));
+    return res;
 #else
     const uint32_t u = static_cast<uint32_t>(b);
     const uint32_t sgn = (u << 8) & 0x8000u;
@@ -49,6 +68,12 @@ __device__ __forceinline__ __half_raw fp8_e4m3_to_halfraw(uint8_t b) {
 __device__ __forceinline__ __half2_raw fp8x2_e4m3_to_halfraw2(uint16_t pair) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t u = static_cast<uint32_t>(pair);
+    __half2_raw out;
+    out.x = static_cast<unsigned short>(e4m3_to_f16_bits(u & 0xFFu));
+    out.y = static_cast<unsigned short>(e4m3_to_f16_bits((u >> 8) & 0xFFu));
+    return out;
 #else
     const uint32_t u = static_cast<uint32_t>(pair);
     // Spread low byte into bits [7:0] and high byte into bits [23:16].
@@ -69,6 +94,23 @@ __device__ __forceinline__ __half2_raw fp8x2_e4m3_to_halfraw2(uint16_t pair) {
 __device__ __forceinline__ __half2_raw fp4x2_e2m1_to_halfraw2(uint8_t byte) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
     return __nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    // Pascal: build the exact fp16 bits with integer ALU only. GP104 runs fp16
+    // arithmetic at 1/64 rate, and E2M1 values are all exact in fp16.
+    const uint32_t u = static_cast<uint32_t>(byte);
+    const uint32_t lo = u & 0xFu;
+    const uint32_t hi = (u >> 4) & 0xFu;
+    const uint32_t e0 = (lo >> 1) & 3u, m0 = lo & 1u;
+    const uint32_t e1 = (hi >> 1) & 3u, m1 = hi & 1u;
+    const uint32_t exp0 = e0 ? (14u + e0) : (m0 ? 14u : 0u);
+    const uint32_t exp1 = e1 ? (14u + e1) : (m1 ? 14u : 0u);
+    const uint32_t mag0 = (exp0 << 10) | (e0 ? (m0 << 9) : 0u);
+    const uint32_t mag1 = (exp1 << 10) | (e1 ? (m1 << 9) : 0u);
+    const uint32_t raw = ((lo & 8u) << 12) | ((hi & 8u) << 28) | mag0 | (mag1 << 16);
+    __half2_raw out;
+    out.x = static_cast<unsigned short>(raw & 0xFFFFu);
+    out.y = static_cast<unsigned short>(raw >> 16);
+    return out;
 #else
     const uint32_t u = static_cast<uint32_t>(byte);
     // Spread low nibble to [3:0] and high nibble to [19:16], then place sign at bit 15/31 and mag at [11:9]/[27:25].

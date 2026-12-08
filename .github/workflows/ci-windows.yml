@@ -8,7 +8,8 @@ on:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    # Pin windows-2022 (VS 2022 / MSVC 14.4x) because CUDA 12.8's cudafe++ crashes on VS 2026 (MSVC 14.52) STL headers.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -29,10 +30,10 @@ jobs:
           cuda: '12.8.0'
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
-      - name: Configure Ninja build (MSVC + NVCC)
+      - name: Configure Ninja build (MSVC + NVCC, all models)
         shell: cmd
         run: |
-          python configure.py --models=qwen4_moe --cuda-arch=89 --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows"
+          python configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=89 --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows"
 
       - name: Build extensa.exe and extensa-test.exe
         shell: cmd

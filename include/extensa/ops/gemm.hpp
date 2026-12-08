@@ -32,6 +32,16 @@ public:
                         void* stream,
                         std::string& err);
 
+    // Y[B, rows] = X[B, cols] @ (W_mxfp8[rows, cols] * ue8m0(scales[rows, cols/32]))^T
+    bool gemm_mxfp8_batch(const MxFp8Matrix& w,
+                          const float* x_f32_dev,
+                          float* y_f32_dev,
+                          uint32_t batch,
+                          uint16_t* w_bf16_scratch,
+                          uint16_t* x_bf16_scratch,
+                          void* stream,
+                          std::string& err);
+
     // Y[B, rows] = X[B, cols] @ (e2m1(W) * fp8(group_scales) * row_scales)^T
     bool gemm_nvfp4_batch(const Nvfp4Matrix& w,
                           const float* x_f32_dev,
@@ -66,6 +76,7 @@ public:
     // Dequant-once / pre-converted BF16 Tensor Core helpers (eliminates 11x redundant per-tile weight unpacks in prefill!):
     bool dequant_q6_to_bf16(const Q6Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
     bool dequant_fp8_to_bf16(const Fp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
+    bool dequant_mxfp8_to_bf16(const MxFp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
     bool convert_f32_to_bf16(const float* src_f32, uint16_t* dst_bf16, uint32_t numel, void* stream, std::string& err);
     bool gemm_bf16_raw(const uint16_t* w_bf16_dev,
                        const uint16_t* x_bf16_dev,

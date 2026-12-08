@@ -21,6 +21,17 @@ bool gemv_fp8_batch(const Fp8Matrix& w,
                     void* stream,
                     std::string& err);
 
+// Block-32 OCP MXFP8 GEMV (FP8-E4M3 weights + UE8M0 scale per 32 contiguous K elements, FP32 activations):
+//   y[b, rows] = (W_mxfp8[rows, cols] * ue8m0(scales[rows, cols/32])) @ x[b, cols]
+// Requires cols % 32 == 0. Supports dense_bf16 fallback (w.bf16_ref != nullptr).
+bool gemv_mxfp8(const MxFp8Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err);
+bool gemv_mxfp8_batch(const MxFp8Matrix& w,
+                      const float* x_dev,
+                      float* y_dev,
+                      uint32_t batch,
+                      void* stream,
+                      std::string& err);
+
 // NVFP4 (Four-over-Six, group=16) single-token & batched Blackwell TC GEMV:
 //   y[b, rows] = (e2m1(W) * fp8(group_scales) * row_scales) @ x[b, cols]
 // Requires cols % 64 == 0.
@@ -219,6 +230,25 @@ bool shared_expert_fused_fp8_batch(const Fp8Matrix& gate_w,
                                    uint32_t batch,
                                    void* stream,
                                    std::string& err);
+
+// Fused Block-32 MXFP8 Shared Expert for 1 <= batch <= 16:
+//   W8A16 FP16 Tensor Core (mma.sync.aligned.m16n8k16) with per-32-K FP32 UE8M0 scaling
+//   (zero activation quantization error, zero FP16 scale underflow, full sm_120a/121a/89/86 parity).
+//   Supports dense_bf16 fallback when bf16_ref != nullptr.
+// Writes x_f16_dev [batch, hidden_size] (FP16, reusable by MoE!), out_dev [batch, hidden_size], gate_scalar_dev [batch].
+// inter_f16_dev needs >= batch * gate_w.rows * sizeof(uint16_t) bytes.
+bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
+                                     const MxFp8Matrix& up_w,
+                                     const MxFp8Matrix& down_w,
+                                     const uint16_t* expert_gate_bf16,
+                                     const float* x_dev,
+                                     uint16_t* x_f16_dev,
+                                     uint16_t* inter_f16_dev,
+                                     float* out_dev,
+                                     float* gate_scalar_dev,
+                                     uint32_t batch,
+                                     void* stream,
+                                     std::string& err);
 
 // Grouped batched NVFP4 routed experts for B <= 32 tokens (prefill & DFlash2 verification):
 // Reads each unique hit expert's weights ONCE across up to 8 routed tokens!

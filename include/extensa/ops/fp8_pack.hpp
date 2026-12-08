@@ -26,6 +26,29 @@ bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
                                   uint32_t cols,
                                   std::string& err);
 
+// Block-32 OCP MXFP8-E4M3 tensor quantized on load from BF16.
+// Original value ≈ float(data[r, c]) * 2^(int(scales[r, c / 32]) - 127).
+// Memory: 33/32 = 1.03125 bytes/weight (FP8-E4M3 data + 1-byte UE8M0 scale per 32 K elements).
+struct MxFp8Matrix {
+    uint8_t* data{nullptr};      // [rows, cols] FP8 E4M3 on device (row-major)
+    uint8_t* scales{nullptr};    // [rows, cols / 32] UE8M0 power-of-two scales on device (row-major)
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
+
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
+    uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 5); }
+};
+
+// Quantize a [rows, cols] BF16 matrix on device into Block-32 OCP MXFP8 (FP8-E4M3 + UE8M0 scales).
+// Requires cols % 32 == 0.
+bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
+                                    uint8_t* dst_fp8_dev,
+                                    uint8_t* dst_scales_dev,
+                                    uint32_t rows,
+                                    uint32_t cols,
+                                    std::string& err);
+
 // NVFP4 (E2M1, group=16 FP8-E4M3 scales, per-row F32 scale) quantized on load with Four-over-Six scale search.
 // Value ≈ e2m1(data) * fp8(group_scales[r, c/16]) * row_scales[r].
 // Memory: 0.5625 bytes/weight (4.5 bits/weight) — 1.78x smaller & faster than FP8!

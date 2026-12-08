@@ -101,6 +101,52 @@ __global__ void dequant_fp8_to_bf16_kernel(const uint8_t* __restrict__ src,
     dst4[idx * 2u + 1u] = out1;
 }
 
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
+    return __uint_as_float(static_cast<uint32_t>(e) << 23);
+}
+
+// Fast vectorized Block-32 MXFP8 (FP8-E4M3 + UE8M0 scale per 32 K elems) -> BF16 dequantizer for cuBLAS prefill.
+// Each thread converts 16 contiguous FP8 weights (half of one 32-element block) -> 16 BF16 weights (2 x uint4).
+// Requires cols % 32 == 0 so (idx >> 1) is the exact 32-element block index across all rows with zero divisions!
+__global__ void dequant_mxfp8_to_bf16_kernel(const uint8_t* __restrict__ src,
+                                             const uint8_t* __restrict__ scales,
+                                             uint16_t* __restrict__ dst,
+                                             size_t total_vecs) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_vecs) return;
+
+    const float sc = ue8m0_to_f32(scales[idx >> 1]);
+    const uint4 wb = reinterpret_cast<const uint4*>(src)[idx];
+    const uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
+
+    uint4 out0, out1;
+    uint32_t* o32_0 = reinterpret_cast<uint32_t*>(&out0);
+    uint32_t* o32_1 = reinterpret_cast<uint32_t*>(&out1);
+
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float2 f01 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j] & 0xFFFFu));
+        const float2 f23 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j] >> 16));
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(f01.x * sc, f01.y * sc);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(f23.x * sc, f23.y * sc);
+        o32_0[j * 2] = *reinterpret_cast<const uint32_t*>(&b01);
+        o32_0[j * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b23);
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float2 f01 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j + 2] & 0xFFFFu));
+        const float2 f23 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j + 2] >> 16));
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(f01.x * sc, f01.y * sc);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(f23.x * sc, f23.y * sc);
+        o32_1[j * 2] = *reinterpret_cast<const uint32_t*>(&b01);
+        o32_1[j * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b23);
+    }
+
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[idx * 2u] = out0;
+    dst4[idx * 2u + 1u] = out1;
+}
+
 struct Q6Block1024Pod {
     uint2 lo[64];
     uint2 hi_pair[32];
@@ -286,6 +332,21 @@ bool BlasContext::gemm_fp8_batch(const Fp8Matrix& w,
     return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
 }
 
+bool BlasContext::gemm_mxfp8_batch(const MxFp8Matrix& w,
+                                   const float* x_f32_dev,
+                                   float* y_f32_dev,
+                                   uint32_t batch,
+                                   uint16_t* w_bf16_scratch,
+                                   uint16_t* x_bf16_scratch,
+                                   void* stream,
+                                   std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return gemm_bf16_batch(w.bf16_ref, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+    }
+    if (!dequant_mxfp8_to_bf16(w, w_bf16_scratch, stream, err)) return false;
+    return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+}
+
 bool BlasContext::gemm_nvfp4_batch(const Nvfp4Matrix& w,
                                    const float* x_f32_dev,
                                    float* y_f32_dev,
@@ -365,6 +426,32 @@ bool BlasContext::dequant_fp8_to_bf16(const Fp8Matrix& w, uint16_t* dst_bf16, vo
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("dequant_fp8_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::dequant_mxfp8_to_bf16(const MxFp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err) {
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.bf16_ref != nullptr) {
+        const cudaError_t ce = cudaMemcpyAsync(dst_bf16, w.bf16_ref, w.data_bytes() * 2ull, cudaMemcpyDeviceToDevice, cs);
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_mxfp8_to_bf16(bf16_ref): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+    if ((w.cols & 31u) != 0) {
+        err = "dequant_mxfp8_to_bf16 requires cols % 32 == 0";
+        return false;
+    }
+    const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    if (total_vecs == 0) return true;
+    dequant_mxfp8_to_bf16_kernel<<<static_cast<uint32_t>((total_vecs + 255u) / 256u), 256u, 0, cs>>>(
+        w.data, w.scales, dst_bf16, total_vecs);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_mxfp8_to_bf16_kernel: ") + cudaGetErrorString(ce);
         return false;
     }
     return true;

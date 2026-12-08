@@ -19,3 +19,7 @@
 - NVIDIA GeForce RTX 5060 Laptop GPU (`sm_120a`, 26 SMs, 8 GiB GDDR7, 32 MiB L2, 384 GB/s, PCIe Gen5 x8)
 - Intel Core Ultra 7 255H (16 cores, AVX-VNNI, 30 GiB RAM)
 - NVMe SSD (`liburing` async reads for 19.07 GiB FP8 PLE table)
+
+## Releases & Git Hygiene
+- **Cut GitHub releases at milestones:** After a meaningful batch of user-facing features, platform ports, or major performance/architecture milestones lands on `main` (with green CI), create an annotated semver tag (`vX.Y.Z`) and publish a GitHub Release (`gh release create`) summarizing the changes since the previous tag.
+- **No AI co-author trailers:** Do not add `Co-Authored-By:` or session trailers for AI agents/models to commit messages, and strip them when merging external PRs if present.

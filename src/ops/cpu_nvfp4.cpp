@@ -127,6 +127,21 @@ inline float apply_gated_swiglu_scalar(float gv, float uv, float gate_softcap, f
     return (g_eff * sig) * u_eff;
 }
 
+// Storage slot for the interleaved [0,4,1,5,2,6,3,7] lane order of dot8_avx2_interleaved:
+// quantizers store bias12/scales at this slot so every hot dot loop drops BOTH
+// _mm256_permutevar8x32_* (Port-5 saved 2x per 8-group step). Partial (<8) tail blocks
+// stay linear so scalar tails keep reading them in order. Identity under AVX-VNNI.
+static inline uint32_t avx2_group_slot(uint32_t g, uint32_t total_groups) {
+#ifdef __AVXVNNI__
+    (void)total_groups;
+    return g;
+#else
+    const uint32_t base = g & ~7u;
+    if (base + 8u > total_groups) return g;
+    return base | ((g & 3u) << 1) | ((g >> 2) & 1u);
+#endif
+}
+
 // Inline single-group (16-element) q8_16 quantization: used both for x_batch and fused inline inside Stage 56!
 EXTENSA_FORCEINLINE void quantize_one_group_q8_16(const float* EXTENSA_RESTRICT xg,
                                                                     int8_t* EXTENSA_RESTRICT q_even,
@@ -174,7 +189,8 @@ void quantize_split_q8_16(const float* EXTENSA_RESTRICT x,
                           float* EXTENSA_RESTRICT scales) {
     const uint32_t ng = n >> 4;
     for (uint32_t g = 0; g < ng; ++g) {
-        quantize_one_group_q8_16(x + g * 16u, q_even + g * 8u, q_odd + g * 8u, bias12[g], scales[g]);
+        const uint32_t slot = avx2_group_slot(g, ng);
+        quantize_one_group_q8_16(x + g * 16u, q_even + g * 8u, q_odd + g * 8u, bias12[slot], scales[slot]);
     }
 }
 
@@ -225,9 +241,6 @@ inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
     const __m256i kMask0F = _mm256_set1_epi8(0x0F);
-#ifndef __AVXVNNI__
-    const __m256i kPerm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-#endif
 
     __m256 acc8 = _mm256_setzero_ps();
     uint32_t g = 0;
@@ -248,11 +261,10 @@ inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
         const __m256 wsc = decode_ue4m3_x8_avx2(w_scales + g);
         const __m256 xsc = _mm256_loadu_ps(x_scales + g);
 #else
-        const __m256i b8 = _mm256_permutevar8x32_epi32(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g)), kPerm);
+        const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
         const __m256i d8 = dot8_avx2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
         const __m256 wsc = decode_ue4m3_x8_interleaved_avx2(w_scales + g);
-        const __m256 xsc = _mm256_permutevar8x32_ps(_mm256_loadu_ps(x_scales + g), kPerm);
+        const __m256 xsc = _mm256_loadu_ps(x_scales + g);
 #endif
         acc8 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), acc8);
     }
@@ -291,9 +303,6 @@ inline void nvfp4_row_dot4_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
     const __m256i kMask0F = _mm256_set1_epi8(0x0F);
-#ifndef __AVXVNNI__
-    const __m256i kPerm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-#endif
 
     __m256 a0 = _mm256_setzero_ps();
     __m256 a1 = _mm256_setzero_ps();
@@ -322,9 +331,8 @@ inline void nvfp4_row_dot4_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_
         (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), (ACC)); \
     } while (0)
 #else
-        const __m256i b8 = _mm256_permutevar8x32_epi32(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g)), kPerm);
-        const __m256 xsc = _mm256_permutevar8x32_ps(_mm256_loadu_ps(x_scales + g), kPerm);
+        const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
+        const __m256 xsc = _mm256_loadu_ps(x_scales + g);
 
 #define DOT8_STEP(W, S, ACC) do { \
         const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
@@ -375,9 +383,6 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
     const __m256i kMask0F = _mm256_set1_epi8(0x0F);
-#ifndef __AVXVNNI__
-    const __m256i kPerm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-#endif
     const uint32_t x_stride_b = num_groups * 8u;
 
     const int8_t* xe_p[K];
@@ -426,9 +431,8 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
             const __m256i d8 = dot8_vnni_u8(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
 #else
-            const __m256i b8 = _mm256_permutevar8x32_epi32(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g)), kPerm);
-            const __m256 xsc = _mm256_permutevar8x32_ps(_mm256_loadu_ps(xs_p[k] + g), kPerm);
+            const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
+            const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
             const __m256i d8 = dot8_avx2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
 #endif
             a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc0, xsc), a0[k]);
@@ -460,9 +464,8 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
             const __m256i d8 = dot8_vnni_u8(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
 #else
-            const __m256i b8 = _mm256_permutevar8x32_epi32(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g)), kPerm);
-            const __m256 xsc = _mm256_permutevar8x32_ps(_mm256_loadu_ps(xs_p[k] + g), kPerm);
+            const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
+            const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
             const __m256i d8 = dot8_avx2_interleaved(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
 #endif
             a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc1, xsc), a1[k]);
@@ -990,11 +993,12 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                     _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
                 }
                 const size_t p_g = static_cast<size_t>(off) * inter_groups + g_idx;
+                const size_t p_s = static_cast<size_t>(off) * inter_groups + avx2_group_slot(g_idx, inter_groups);
                 quantize_one_group_q8_16(sw16,
                                          inter_q8_even_.data() + p_g * 8u,
                                          inter_q8_odd_.data() + p_g * 8u,
-                                         inter_bias12_[p_g],
-                                         inter_scales_[p_g]);
+                                         inter_bias12_[p_s],
+                                         inter_scales_[p_s]);
             } else {
                 alignas(32) float g16[kMaxBatchTok][16];
                 alignas(32) float u16[kMaxBatchTok][16];
@@ -1034,11 +1038,12 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                         _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
                     }
                     const size_t p_g = static_cast<size_t>(off + k) * inter_groups + g_idx;
+                    const size_t p_s = static_cast<size_t>(off + k) * inter_groups + avx2_group_slot(g_idx, inter_groups);
                     quantize_one_group_q8_16(sw16,
                                              inter_q8_even_.data() + p_g * 8u,
                                              inter_q8_odd_.data() + p_g * 8u,
-                                             inter_bias12_[p_g],
-                                             inter_scales_[p_g]);
+                                             inter_bias12_[p_s],
+                                             inter_scales_[p_s]);
                 }
             }
             phase5_done_.fetch_add(1u, std::memory_order_acq_rel);
@@ -1050,10 +1055,11 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
         }
 
         // Phase B (Stage 6): Deterministic u=0..num_experts-1 Down + Weighted Accumulate!
-        // kChunk6=16 gives 128 chunks across 14 P+E threads, eliminating E-core straggler tails!
+        // Arrow Lake (14 P+E threads): kChunk6=16 gives 128 chunks, eliminating E-core straggler tails.
+        // Small homogeneous pools: 64-row chunks keep DDR4 row-buffer + prefetchers warm per expert.
         const uint32_t num_groups_down = inter_groups;
         const uint32_t row_bytes_down = job.inter_size >> 1;
-        constexpr uint32_t kChunk6 = 16u;
+        const uint32_t kChunk6 = (num_threads_ <= 6u) ? 64u : 16u;
 
         while (true) {
             const uint32_t r0 = next_work6_.fetch_add(kChunk6, std::memory_order_relaxed);

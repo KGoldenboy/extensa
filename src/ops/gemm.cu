@@ -1,5 +1,6 @@
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -15,16 +16,8 @@ namespace {
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    const uint32_t u = static_cast<uint32_t>(b);
-    const uint32_t s = (u & 0x80u) << 24;
-    const uint32_t e = (u >> 3) & 0xFu;
-    const uint32_t m = u & 0x7u;
-    if (e == 0u) {
-        const uint32_t p = 31u - __clz(m | 1u);
-        return __uint_as_float(s | ((m == 0u) ? 0u : (((118u + p) << 23) | ((m - (1u << p)) << (23u - p)))));
-    }
-    if (e == 15u && m == 7u) return __uint_as_float(s | 0x7FC00000u);
-    return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
+    // GP104: branchless exact decode (see fp_unpack.cuh; NaN codes never occur in quantized data).
+    return fp8_e4m3_to_f32_fast(static_cast<uint32_t>(b));
 #else
     return __half2float(fp8_e4m3_to_halfraw(b));
 #endif
@@ -69,7 +62,7 @@ __global__ void dequant_nvfp4_to_bf16_kernel(const uint8_t* __restrict__ src_dat
     if (idx >= total_g) return;
 
     const uint32_t row = static_cast<uint32_t>(idx / ngroups);
-    const float sc = row_scales[row] * fp8_e4m3_to_f32(src_gscales[idx]);
+    const float sc = row_scales[row] * ue4m3_to_f32_fast(src_gscales[idx] & 0x7Fu);
     const uint2 wb = reinterpret_cast<const uint2*>(src_data)[idx];
 
     uint4 out0, out1;
@@ -162,7 +155,7 @@ __global__ void dequant_q6_to_bf16_kernel(const uint8_t* __restrict__ src_blocks
     const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
         src_blocks + (static_cast<size_t>(row) * nblk + blk) * 800ull);
 
-    const float sc = row_scales[row] * fp8_e4m3_to_f32(bp->gs[chk >> 1]);
+    const float sc = row_scales[row] * ue4m3_to_f32_fast(bp->gs[chk >> 1] & 0x7Fu);
     const uint2 lo = bp->lo[chk];
     const uint32_t p = chk >> 3;
     const uint32_t half = (chk >> 2) & 1u;
@@ -275,7 +268,7 @@ __global__ void dequant_nvfp4_rows_to_f32_kernel(const uint8_t* __restrict__ src
     const uint32_t g = static_cast<uint32_t>(idx - static_cast<size_t>(loc_row) * ngroups);
     const uint32_t row = r0 + loc_row;
     const size_t g_idx = static_cast<size_t>(row) * ngroups + g;
-    const float sc = row_scales[row] * fp8_e4m3_to_f32(src_gscales[g_idx]);
+    const float sc = row_scales[row] * ue4m3_to_f32_fast(src_gscales[g_idx] & 0x7Fu);
     const uint2 wb = reinterpret_cast<const uint2*>(src_data)[g_idx];
     float4* dst4 = reinterpret_cast<float4*>(dst) + idx * 4ull;
     const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(wb.x & 0xFFu));
@@ -312,7 +305,7 @@ __global__ void dequant_q6_rows_to_f32_kernel(const uint8_t* __restrict__ src_bl
     const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
         src_blocks + (static_cast<size_t>(row) * nblk + blk) * 800ull);
 
-    const float sc = row_scales[row] * fp8_e4m3_to_f32(bp->gs[chk >> 1]);
+    const float sc = row_scales[row] * ue4m3_to_f32_fast(bp->gs[chk >> 1] & 0x7Fu);
     const uint2 lo = bp->lo[chk];
     const uint32_t p = chk >> 3;
     const uint32_t half = (chk >> 2) & 1u;
@@ -350,6 +343,9 @@ bool BlasContext::init(void* stream, std::string& err) {
     if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
         is_sm61_ = (prop.major < 7);
     }
+    // sm_61: eagerly allocate the dp4a x-quantization slab BEFORE any CUDA graph capture
+    // (draft graphs would otherwise hit cudaMalloc-inside-capture failures).
+    if (is_sm61_ && !ensure_sm61_q8_scratch(err)) return false;
     cublasHandle_t h = nullptr;
     cublasStatus_t st = cublasCreate(&h);
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -798,6 +794,80 @@ bool BlasContext::gemm_bf16_raw(const uint16_t* w_bf16_dev,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) {
         err = "cublasGemmEx(bf16_raw) failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::dequant_q6_to_f32(const Q6Matrix& w, float* dst_f32, void* stream, std::string& err) {
+    if ((w.cols & 1023u) != 0) {
+        err = "dequant_q6_to_f32 requires cols % 1024 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t n16 = w.cols >> 4;
+    const size_t total_16 = static_cast<size_t>(w.rows) * n16;
+    dequant_q6_rows_to_f32_kernel<<<static_cast<uint32_t>((total_16 + 255ull) / 256ull), 256u, 0, cs>>>(
+        w.blocks, w.row_scales, dst_f32, 0u, w.rows, w.cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_q6_rows_to_f32_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::dequant_fp8_to_f32(const Fp8Matrix& w, float* dst_f32, void* stream, std::string& err) {
+    if ((w.cols & 15u) != 0) {
+        err = "dequant_fp8_to_f32 requires cols % 16 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    dequant_fp8_rows_to_f32_kernel<<<static_cast<uint32_t>((total_vecs + 255ull) / 256ull), 256u, 0, cs>>>(
+        w.data, w.row_scales, dst_f32, 0u, w.rows, w.cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_fp8_rows_to_f32_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::convert_bf16_to_f32(const uint16_t* src_bf16, float* dst_f32, uint32_t numel, void* stream, std::string& err) {
+    if (numel == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    bf16_to_f32_vec_kernel<<<(numel + 1023u) / 1024u, 256u, 0, cs>>>(src_bf16, dst_f32, numel);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("bf16_to_f32_vec_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::gemm_f32_raw(const float* w_f32_dev,
+                               const float* x_f32_dev,
+                               float* y_f32_dev,
+                               uint32_t batch,
+                               uint32_t rows,
+                               uint32_t cols,
+                               void* stream,
+                               std::string& err) {
+    (void) stream;  // handle_ is bound to the engine stream in init()
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cublasStatus_t st = cublasSgemm(
+        static_cast<cublasHandle_t>(handle_),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        static_cast<int>(rows), static_cast<int>(batch), static_cast<int>(cols),
+        &alpha,
+        w_f32_dev, static_cast<int>(cols),
+        x_f32_dev, static_cast<int>(cols),
+        &beta,
+        y_f32_dev, static_cast<int>(rows));
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasSgemm(f32_raw) failed: status " + std::to_string(static_cast<int>(st));
         return false;
     }
     return true;

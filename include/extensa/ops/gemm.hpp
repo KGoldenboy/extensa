@@ -77,6 +77,21 @@ public:
                        void* stream,
                        std::string& err);
 
+    // sm_61 FP32 prefill hoist: dequant ONCE per layer into a big borrowed buffer, then per-tile
+    // raw FP32 Sgemm — skips the per-tile BF16 re-staging of weights+activations entirely
+    // (Pascal has no BF16 tensor cores; cublasSgemm on FP32 is the fast path).
+    bool dequant_q6_to_f32(const Q6Matrix& w, float* dst_f32, void* stream, std::string& err);
+    bool dequant_fp8_to_f32(const Fp8Matrix& w, float* dst_f32, void* stream, std::string& err);
+    bool convert_bf16_to_f32(const uint16_t* src_bf16, float* dst_f32, uint32_t numel, void* stream, std::string& err);
+    bool gemm_f32_raw(const float* w_f32_dev,
+                      const float* x_f32_dev,
+                      float* y_f32_dev,
+                      uint32_t batch,
+                      uint32_t rows,
+                      uint32_t cols,
+                      void* stream,
+                      std::string& err);
+
 private:
     bool ensure_sm61_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& err);
     void* handle_{nullptr};

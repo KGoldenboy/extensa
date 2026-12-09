@@ -15,6 +15,24 @@
 
 namespace extensa::ops {
 
+// Branchless exact UE4M3 (unsigned E4M3 group scales, bit 7 == 0, finite codes 0..126) -> FP32.
+// 4 ALU ops, 0 branches, 0 __clz — replaces the 2-branch + clz path that burned ~282M decode
+// unpacks per verify round on sm_61. Bit-exact for all finite codes: normals are
+// (u<<20)+(120<<23) = ((e+120)<<23)|m<<20; subnormals (u<8) are u * 2^-9, exact in FP32.
+__device__ __forceinline__ float ue4m3_to_f32_fast(uint32_t u) {
+    const float norm = __uint_as_float((u << 20) + (120u << 23));
+    const float sub = __uint2float_rn(u) * (1.0f / 512.0f);
+    return (u < 8u) ? sub : norm;
+}
+
+// Branchless exact signed E4M3 (finite packed weights; 0x7F/0xFF NaN codes never occur in this
+// engine's quantized data) -> FP32. 5 ALU ops, 0 branches, 0 __clz.
+__device__ __forceinline__ float fp8_e4m3_to_f32_fast(uint32_t b) {
+    const uint32_t sign = (b & 0x80u) << 24;
+    const float mag = ue4m3_to_f32_fast(b & 0x7Fu);
+    return __uint_as_float(__float_as_uint(mag) | sign);
+}
+
 // Architecture-portable, bit-exact FP8 (E4M3) & FP4 (E2M1) -> FP16 unpackers:
 //   - sm_120a / sm_121a (__CUDA_ARCH__ >= 1000): native Blackwell hardware PTX
 //     (cvt.rn.f16x2.e2m1x2 and cvt.rn.f16x2.e4m3x2 — zero regression).

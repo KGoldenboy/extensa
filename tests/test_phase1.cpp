@@ -893,6 +893,104 @@ void test_phase4_dflash2_kernels() {
         std::printf("[PASS] nvfp4_experts_batch_grouped TC (B=%u, max_diff=%.2e, rel=%.4f)\n", B, max_diff, max_diff / max_ref);
         EXTENSA_ASSERT(max_diff / max_ref < 0.03f);
     }
+
+    // 5. Exact dual-PRMT E2M1->int8 LUT across all 16 nibble codes (int8 = 2x e2m1 magnitude).
+    {
+        int32_t lut32[32] = {};
+        EXTENSA_ASSERT_MSG(ops::fp4_i8_lut_sm61_check(lut32, nullptr, err), err.c_str());
+        const int32_t expect[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        for (uint32_t c = 0; c < 16u; ++c) {
+            for (uint32_t w = 0; w < 2u; ++w) {
+                const int32_t word = lut32[c * 2u + w];
+                for (uint32_t byte = 0; byte < 4u; ++byte) {
+                    const int32_t got = (word >> (byte * 8)) & 0xFF;
+                    const int32_t ref = expect[c] & 0xFF;
+                    EXTENSA_ASSERT(got == ref);
+                }
+            }
+        }
+        std::printf("[PASS] fp4x8_to_i8x2 dual-PRMT LUT (16/16 E2M1 codes exact, sign + magnitude)\n");
+    }
+
+    // 6. nvfp4_experts_batch_grouped_q8 (sm_61 B2 dp4a path) vs exact nvfp4_experts_topk reference.
+    //    Two int8 activation quantizations (x per-32 + inter per-16) -> tolerance 0.06.
+    {
+        constexpr uint32_t H = 256, INTER = 128, B = 6;
+        constexpr uint64_t g_data_off = 0;
+        constexpr uint64_t g_scale_off = static_cast<uint64_t>(INTER) * (H / 2);
+        constexpr uint64_t u_data_off = g_scale_off + static_cast<uint64_t>(INTER) * (H / 16);
+        constexpr uint64_t u_scale_off = u_data_off + static_cast<uint64_t>(INTER) * (H / 2);
+        constexpr uint64_t d_data_off = u_scale_off + static_cast<uint64_t>(INTER) * (H / 16);
+        constexpr uint64_t d_scale_off = d_data_off + static_cast<uint64_t>(H) * (INTER / 2);
+        constexpr uint64_t meta_off = align_up(d_scale_off + static_cast<uint64_t>(H) * (INTER / 16), 256);
+        constexpr uint64_t slot_bytes = meta_off + sizeof(ExpertMeta);
+
+        std::vector<uint8_t> h_slot(slot_bytes, 0);
+        for (uint64_t i = 0; i < meta_off; ++i) {
+            h_slot[i] = static_cast<uint8_t>((i * 53u + 29u) & 0x77u);
+        }
+        for (uint64_t i = g_scale_off; i < u_data_off; ++i) h_slot[i] = 0x38u;
+        for (uint64_t i = u_scale_off; i < d_data_off; ++i) h_slot[i] = 0x34u;
+        for (uint64_t i = d_scale_off; i < meta_off; ++i) h_slot[i] = 0x38u;
+        ExpertMeta meta{1.0f, 0.25f, 1.0f, 0.25f, 1.0f, 0.25f, {}};
+        std::memcpy(h_slot.data() + meta_off, &meta, sizeof(meta));
+
+        std::vector<float> h_x(B * H);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.041f) * 0.8f;
+
+        auto* d_slot = static_cast<uint8_t*>(vram.alloc(slot_bytes, 256));
+        auto* d_x = static_cast<float*>(vram.alloc(B * H * 4, 256));
+        auto* d_out_grp = static_cast<float*>(vram.alloc(B * H * 4, 256));
+        auto* d_out_ref = static_cast<float*>(vram.alloc(B * H * 4, 256));
+        auto* d_uslots = static_cast<const uint8_t**>(vram.alloc(64, 256));
+        auto* d_uoff = static_cast<uint32_t*>(vram.alloc(64, 256));
+        auto* d_ucnt = static_cast<uint32_t*>(vram.alloc(64, 256));
+        auto* d_ptok = static_cast<uint32_t*>(vram.alloc(64, 256));
+        auto* d_pw = static_cast<float*>(vram.alloc(64, 256));
+        auto* d_x_q8 = static_cast<uint8_t*>(vram.alloc(B * H + 256, 256));
+        auto* d_x_sc = static_cast<float*>(vram.alloc(B * (H / 32) * 4 + 256, 256));
+        auto* d_inter_q8 = static_cast<uint8_t*>(vram.alloc(B * INTER + 256, 256));
+        auto* d_inter_sc = static_cast<float*>(vram.alloc(B * (INTER / 16) * 4 + 256, 256));
+        auto* d_inter_ref = static_cast<float*>(vram.alloc(B * INTER * 4, 256));
+
+        const uint8_t* h_uslots[1] = {d_slot};
+        uint32_t h_uoff[1] = {0}, h_ucnt[1] = {B};
+        uint32_t h_ptok[B] = {0, 1, 2, 3, 4, 5};
+        float h_pw[B] = {0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_slot, h_slot.data(), slot_bytes, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uslots, h_uslots, sizeof(h_uslots), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uoff, h_uoff, sizeof(h_uoff), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ucnt, h_ucnt, sizeof(h_ucnt), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok, h_ptok, sizeof(h_ptok), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, h_pw, sizeof(h_pw), err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_q8(
+            d_uslots, d_uoff, d_ucnt, 1, d_ptok, d_pw, d_x, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc,
+            d_out_grp, B, H, INTER,
+            g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off,
+            nullptr, err, true, false), err.c_str());
+
+        for (uint32_t b = 0; b < B; ++b) {
+            EXTENSA_ASSERT_MSG(ops::nvfp4_experts_topk(
+                d_uslots, d_pw + b, d_x + b * H, d_inter_ref, d_out_ref + b * H, 1, H, INTER,
+                g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off, nullptr, err), err.c_str());
+        }
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_og(B * H), h_or(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_og.data(), d_out_grp, B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, B * H * 4, err), err.c_str());
+        float max_diff = 0.0f, max_ref = 1e-6f;
+        for (size_t i = 0; i < h_og.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(h_og[i] - h_or[i]));
+            max_ref = std::max(max_ref, std::fabs(h_or[i]));
+        }
+        std::printf("[PASS] nvfp4_experts_batch_grouped_q8 dp4a (B=%u, max_diff=%.2e, rel=%.4f)\n",
+                    B, max_diff, max_diff / max_ref);
+        EXTENSA_ASSERT(max_diff / max_ref < 0.06f);
+    }
 }
 
 void test_phase6_kernels() {

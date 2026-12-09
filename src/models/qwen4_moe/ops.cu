@@ -1868,6 +1868,18 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
 // Grid: h_q (16 blocks), Block: 256 (8 warps per head).
 // Each warp processes 1/8 of the KV cells with ZERO __syncthreads() inside the KV loop!
 // Each lane owns 8 contiguous dims [lane*8 .. lane*8+7] -> single 64-bit (int2) coalesced load per cell!
+// sm_61 only helper: pack 4 pre-scaled floats into one int8x4 word (per-64-dim amax quantization for
+// the dp4a QSA Q*K dot). Values are quantized AFTER the log2(e)/sqrt(d) pre-scale fold.
+__device__ __forceinline__ int32_t pack_i8x4_f32(float a, float b, float c, float d, float inv) {
+    auto q1 = [&](float v) -> uint32_t {
+        int q = __float2int_rn(v * inv);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    };
+    return static_cast<int32_t>(q1(a) | (q1(b) << 8) | (q1(c) << 16) | (q1(d) << 24));
+}
+
 __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
                                                const int8_t* __restrict__ k_cache,
                                                const uint16_t* __restrict__ k_scales,
@@ -1893,6 +1905,25 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
     const float* q_ptr = q + static_cast<size_t>(qh) * head_dim + d0;
     const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
     const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    // sm_61: per-64-dim-group q8 quantization on the SAME log2(e)/sqrt(d)-pre-scaled values as the
+    // window/split2 kernels (bit-identical words -> exact cross-kernel parity); ln2 folds back into
+    // q_sc so this kernel's natural-log expf softmax below stays domain-correct.
+    const float q_pre = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
+    const float4 qp0 = make_float4(q0.x * q_pre, q0.y * q_pre, q0.z * q_pre, q0.w * q_pre);
+    const float4 qp1 = make_float4(q1.x * q_pre, q1.y * q_pre, q1.z * q_pre, q1.w * q_pre);
+    float q_am = fmaxf(fmaxf(fabsf(qp0.x), fabsf(qp0.y)), fmaxf(fabsf(qp0.z), fabsf(qp0.w)));
+    q_am = fmaxf(q_am, fmaxf(fabsf(qp1.x), fabsf(qp1.y)));
+    q_am = fmaxf(q_am, fmaxf(fabsf(qp1.z), fabsf(qp1.w)));
+    q_am = fmaxf(q_am, __shfl_xor_sync(0xffffffffu, q_am, 4));
+    q_am = fmaxf(q_am, __shfl_xor_sync(0xffffffffu, q_am, 2));
+    q_am = fmaxf(q_am, __shfl_xor_sync(0xffffffffu, q_am, 1));
+    const bool q_nz = (q_am > 1e-30f);
+    const float q_inv = q_nz ? (127.0f / q_am) : 0.0f;
+    const int32_t q_i8_0 = pack_i8x4_f32(qp0.x, qp0.y, qp0.z, qp0.w, q_inv);
+    const int32_t q_i8_1 = pack_i8x4_f32(qp1.x, qp1.y, qp1.z, qp1.w, q_inv);
+    const float q_sc = q_nz ? ((q_am * (1.0f / 127.0f)) * (1.0f / 1.4426950408889634f)) : 0.0f;
+#endif
 
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
@@ -1925,6 +1956,16 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
 
         // Coalesced 8-byte (int2) load of 8 int8 K values!
         const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        int32_t d = __dp4a(q_i8_0, kb.x, 0);
+        d = __dp4a(q_i8_1, kb.y, d);
+        d += __shfl_xor_sync(0xffffffffu, d, 4);
+        d += __shfl_xor_sync(0xffffffffu, d, 2);
+        d += __shfl_xor_sync(0xffffffffu, d, 1);
+        float score = static_cast<float>(d) * (q_sc * k_sc);
+        score += __shfl_xor_sync(0xffffffffu, score, 8);
+        score += __shfl_xor_sync(0xffffffffu, score, 16);
+#else
         const int32_t k0 = kb.x;
         const int32_t k1 = kb.y;
         float dot = 0.0f;
@@ -1939,6 +1980,7 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
         dot *= k_sc;
 
         const float score = warp_sum(dot) * inv_sqrt_d;
+#endif
         const float new_max = fmaxf(m_max, score);
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
@@ -2034,6 +2076,24 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     const float* q_ptr = q_all + (static_cast<size_t>(step) * h_q + qh) * head_dim + d0;
     const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
     const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    // sm_61: same per-64-dim-group q8 quantization as qsa_gqa_decode_i8_gated_kernel (bit-identical
+    // words -> exact parity); ln2 folds back for this kernel's natural-log expf softmax.
+    const float q_pre = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
+    const float4 qp0 = make_float4(q0.x * q_pre, q0.y * q_pre, q0.z * q_pre, q0.w * q_pre);
+    const float4 qp1 = make_float4(q1.x * q_pre, q1.y * q_pre, q1.z * q_pre, q1.w * q_pre);
+    float q_am = fmaxf(fmaxf(fabsf(qp0.x), fabsf(qp0.y)), fmaxf(fabsf(qp0.z), fabsf(qp0.w)));
+    q_am = fmaxf(q_am, fmaxf(fabsf(qp1.x), fabsf(qp1.y)));
+    q_am = fmaxf(q_am, fmaxf(fabsf(qp1.z), fabsf(qp1.w)));
+    q_am = fmaxf(q_am, __shfl_xor_sync(0xffffffffu, q_am, 4));
+    q_am = fmaxf(q_am, __shfl_xor_sync(0xffffffffu, q_am, 2));
+    q_am = fmaxf(q_am, __shfl_xor_sync(0xffffffffu, q_am, 1));
+    const bool q_nz = (q_am > 1e-30f);
+    const float q_inv = q_nz ? (127.0f / q_am) : 0.0f;
+    const int32_t q_i8_0 = pack_i8x4_f32(qp0.x, qp0.y, qp0.z, qp0.w, q_inv);
+    const int32_t q_i8_1 = pack_i8x4_f32(qp1.x, qp1.y, qp1.z, qp1.w, q_inv);
+    const float q_sc = q_nz ? ((q_am * (1.0f / 127.0f)) * (1.0f / 1.4426950408889634f)) : 0.0f;
+#endif
 
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
@@ -2064,6 +2124,16 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
         }
         const float k_sc = f16_to_f32(ks_ptr[grp]);
         const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        int32_t d = __dp4a(q_i8_0, kb.x, 0);
+        d = __dp4a(q_i8_1, kb.y, d);
+        d += __shfl_xor_sync(0xffffffffu, d, 4);
+        d += __shfl_xor_sync(0xffffffffu, d, 2);
+        d += __shfl_xor_sync(0xffffffffu, d, 1);
+        float score = static_cast<float>(d) * (q_sc * k_sc);
+        score += __shfl_xor_sync(0xffffffffu, score, 8);
+        score += __shfl_xor_sync(0xffffffffu, score, 16);
+#else
         const int32_t k0 = kb.x;
         const int32_t k1 = kb.y;
         float dot = 0.0f;
@@ -2078,6 +2148,7 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
         dot *= k_sc;
 
         const float score = warp_sum(dot) * inv_sqrt_d;
+#endif
         const float new_max = fmaxf(m_max, score);
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
@@ -2185,6 +2256,27 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
         q0[h] = a;
         q1[h] = b;
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    // sm_61: quantize each Q-head per 64-dim group (8 lanes = exactly one K scale group) so the
+    // Q*K dot becomes 2 __dp4a per (cell, head) instead of 8 FP32 fmaf + full-warp reduce.
+    int32_t q_i8_0[4], q_i8_1[4];
+    float q_sc[4];
+#pragma unroll
+    for (uint32_t h = 0u; h < 4u; ++h) {
+        float am = fmaxf(fmaxf(fabsf(q0[h].x), fabsf(q0[h].y)),
+                         fmaxf(fabsf(q0[h].z), fabsf(q0[h].w)));
+        am = fmaxf(am, fmaxf(fabsf(q1[h].x), fabsf(q1[h].y)));
+        am = fmaxf(am, fmaxf(fabsf(q1[h].z), fabsf(q1[h].w)));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+        const bool nz = (am > 1e-30f);
+        const float inv = nz ? (127.0f / am) : 0.0f;
+        q_i8_0[h] = pack_i8x4_f32(q0[h].x, q0[h].y, q0[h].z, q0[h].w, inv);
+        q_i8_1[h] = pack_i8x4_f32(q1[h].x, q1[h].y, q1[h].z, q1[h].w, inv);
+        q_sc[h] = nz ? (am * (1.0f / 127.0f)) : 0.0f;  // q_scale is already folded into the values
+    }
+#endif
 
     float m_max[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
     float l_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2219,9 +2311,10 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
             vs_ptr = v_scales + row_idx * 4u;
         }
 
-        // Unpack K ONCE into 8 floats and reuse across all 4 Q-heads!
+        // Unpack K ONCE and reuse across all 4 Q-heads! (sm_61: raw int8 words feed __dp4a.)
         const float k_sc = f16_to_f32(ks_ptr[grp]);
         const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 610)
         const float fk0 = static_cast<float>(static_cast<int8_t>(kb.x & 0xFF));
         const float fk1 = static_cast<float>(static_cast<int8_t>((kb.x >> 8) & 0xFF));
         const float fk2 = static_cast<float>(static_cast<int8_t>((kb.x >> 16) & 0xFF));
@@ -2230,6 +2323,7 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
         const float fk5 = static_cast<float>(static_cast<int8_t>((kb.y >> 8) & 0xFF));
         const float fk6 = static_cast<float>(static_cast<int8_t>((kb.y >> 16) & 0xFF));
         const float fk7 = static_cast<float>(static_cast<int8_t>((kb.y >> 24) & 0xFF));
+#endif
 
         // Unpack V ONCE into 8 floats and reuse across all 4 Q-heads!
         const float v_sc_base = f16_to_f32(vs_ptr[grp]);
@@ -2245,6 +2339,18 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
 
 #pragma unroll
         for (uint32_t h = 0u; h < 4u; ++h) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+            // sm_61: int8 Q x int8 K via 2 __dp4a + 8-lane group reduce; the 4 per-group partials
+            // merge with 2 more shuffles (equivalent to the FP32 warp_sum below).
+            int32_t d = __dp4a(q_i8_0[h], kb.x, 0);
+            d = __dp4a(q_i8_1[h], kb.y, d);
+            d += __shfl_xor_sync(0xffffffffu, d, 4);
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            float score = static_cast<float>(d) * (q_sc[h] * k_sc);
+            score += __shfl_xor_sync(0xffffffffu, score, 8);
+            score += __shfl_xor_sync(0xffffffffu, score, 16);
+#else
             float dot = 0.0f;
             dot = fmaf(q0[h].x, fk0, dot);
             dot = fmaf(q0[h].y, fk1, dot);
@@ -2255,6 +2361,7 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
             dot = fmaf(q1[h].z, fk6, dot);
             dot = fmaf(q1[h].w, fk7, dot);
             const float score = warp_sum(dot * k_sc);
+#endif
             const float new_max = fmaxf(m_max[h], score);
             const float exp_old = (m_max[h] == -FLT_MAX) ? 0.0f : exp2f(m_max[h] - new_max);
             const float exp_cur = exp2f(score - new_max);
@@ -2356,6 +2463,27 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
         q0[h] = a;
         q1[h] = b;
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    // sm_61: quantize each Q-head per 64-dim group (8 lanes = exactly one K scale group) so the
+    // Q*K dot becomes 2 __dp4a per (cell, head) instead of 8 FP32 fmaf + full-warp reduce.
+    int32_t q_i8_0[4], q_i8_1[4];
+    float q_sc[4];
+#pragma unroll
+    for (uint32_t h = 0u; h < 4u; ++h) {
+        float am = fmaxf(fmaxf(fabsf(q0[h].x), fabsf(q0[h].y)),
+                         fmaxf(fabsf(q0[h].z), fabsf(q0[h].w)));
+        am = fmaxf(am, fmaxf(fabsf(q1[h].x), fabsf(q1[h].y)));
+        am = fmaxf(am, fmaxf(fabsf(q1[h].z), fabsf(q1[h].w)));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+        const bool nz = (am > 1e-30f);
+        const float inv = nz ? (127.0f / am) : 0.0f;
+        q_i8_0[h] = pack_i8x4_f32(q0[h].x, q0[h].y, q0[h].z, q0[h].w, inv);
+        q_i8_1[h] = pack_i8x4_f32(q1[h].x, q1[h].y, q1[h].z, q1[h].w, inv);
+        q_sc[h] = nz ? (am * (1.0f / 127.0f)) : 0.0f;  // q_scale is already folded into the values
+    }
+#endif
 
     float m_max[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
     float l_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2391,6 +2519,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
 
         const float k_sc = f16_to_f32(ks_ptr[grp]);
         const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 610)
         const float fk0 = static_cast<float>(static_cast<int8_t>(kb.x & 0xFF));
         const float fk1 = static_cast<float>(static_cast<int8_t>((kb.x >> 8) & 0xFF));
         const float fk2 = static_cast<float>(static_cast<int8_t>((kb.x >> 16) & 0xFF));
@@ -2399,6 +2528,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
         const float fk5 = static_cast<float>(static_cast<int8_t>((kb.y >> 8) & 0xFF));
         const float fk6 = static_cast<float>(static_cast<int8_t>((kb.y >> 16) & 0xFF));
         const float fk7 = static_cast<float>(static_cast<int8_t>((kb.y >> 24) & 0xFF));
+#endif
 
         const float v_sc_base = f16_to_f32(vs_ptr[grp]);
         const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
@@ -2413,6 +2543,18 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
 
 #pragma unroll
         for (uint32_t h = 0u; h < 4u; ++h) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+            // sm_61: int8 Q x int8 K via 2 __dp4a + 8-lane group reduce; the 4 per-group partials
+            // merge with 2 more shuffles (equivalent to the FP32 warp_sum below).
+            int32_t d = __dp4a(q_i8_0[h], kb.x, 0);
+            d = __dp4a(q_i8_1[h], kb.y, d);
+            d += __shfl_xor_sync(0xffffffffu, d, 4);
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            float score = static_cast<float>(d) * (q_sc[h] * k_sc);
+            score += __shfl_xor_sync(0xffffffffu, score, 8);
+            score += __shfl_xor_sync(0xffffffffu, score, 16);
+#else
             float dot = 0.0f;
             dot = fmaf(q0[h].x, fk0, dot);
             dot = fmaf(q0[h].y, fk1, dot);
@@ -2423,6 +2565,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
             dot = fmaf(q1[h].z, fk6, dot);
             dot = fmaf(q1[h].w, fk7, dot);
             const float score = warp_sum(dot * k_sc);
+#endif
             const float new_max = fmaxf(m_max[h], score);
             const float exp_old = (m_max[h] == -FLT_MAX) ? 0.0f : exp2f(m_max[h] - new_max);
             const float exp_cur = exp2f(score - new_max);

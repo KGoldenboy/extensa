@@ -3,6 +3,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
+#include "extensa/ops/gemv.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -569,6 +570,20 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ds.prof_hc_ms / nr, ds.prof_gdn_ms / nr, ds.prof_qsa_ms / nr,
                      ds.prof_moe_gpu_ms / nr, ds.prof_lm_head_ms / nr, ds.prof_ple_gpu_ms / nr,
                      ds.miss_h2d_ms / nr, dec_hit_pct);
+        double join_bubble = 0.0, join_excess = 0.0, join_arm = 0.0, join_mcompute = 0.0;
+        uint64_t join_uhits = 0, join_umiss = 0;
+        for (const auto& lj : ds.layer_join) {
+            join_bubble += lj.cpu_bubble_ms;
+            join_excess += lj.gpu_excess_ms;
+            join_arm += lj.cpu_arm_ms;
+            join_mcompute += lj.cpu_compute_ms;
+            join_uhits += lj.unique_hits;
+            join_umiss += lj.unique_misses;
+        }
+        std::fprintf(stderr,
+                     "[joins  ms/round] cpu_bubble=%.2f gpu_excess=%.2f cpu_arm=%.2f cpu_miss=%.2f | unique hits/round=%.1f misses/round=%.1f\n",
+                     join_bubble / nr, join_excess / nr, join_arm / nr, join_mcompute / nr,
+                     static_cast<double>(join_uhits) / nr, static_cast<double>(join_umiss) / nr);
     } else if (profile && ds.tokens_processed > 0) {
         const double nt = static_cast<double>(ds.tokens_processed);
         std::fprintf(stderr,
@@ -768,6 +783,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         engine.reset();
         drafter.reset();
         weights.reset();
+        // sm_61 dp4a scratch must forget its pointer BEFORE the context dies (dangling otherwise).
+        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
         cuda_device_reset();
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
     };
@@ -1183,6 +1200,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
         facade = server::ServeEngine{};
         engine.reset();
         weights.reset();
+        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
         cuda_device_reset();
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
     };
